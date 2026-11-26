@@ -99,4 +99,4 @@ Validated end-to-end on a 40-chapter, 1,711-problem math workbook collection: 10
 
 ## License
 
-No license file yet — add one (e.g. MIT) if you intend to reuse this publicly.
+[MIT](./LICENSE) © 2026 nakseuksa
