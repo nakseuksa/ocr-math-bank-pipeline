@@ -18,6 +18,7 @@ populates taxonomy rule_tags, runs Layer-1 OCR pre-check flags, and emits:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -29,19 +30,31 @@ from typing import Any
 
 import yaml
 
-# Ensure UTF-8 stdout on Windows
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+SCRIPT_VERSION = "1.1.0"
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+
+def detect_default_root_dir() -> Path:
+    """Prefer current working directory if it contains `staging/` or `taxonomy.yaml`, else script grandparent."""
+    cwd = Path.cwd()
+    if (cwd / "staging").is_dir() or (cwd / "taxonomy.yaml").is_file():
+        return cwd
+    return Path(__file__).resolve().parent.parent
+
+
+ROOT_DIR = detect_default_root_dir()
 STAGING_DIR = ROOT_DIR / "staging"
 TAXONOMY_PATH = ROOT_DIR / "taxonomy.yaml"
 
-CHUNKS = [
-    ("上_001_256", ROOT_DIR / "上_001_256" / "part_001_256.md"),
-    ("上_257_313", ROOT_DIR / "上_257_313" / "part_257_313.md"),
-    ("下_001_200", ROOT_DIR / "下_001_200" / "part_001_200.md"),
-    ("下_201_400", ROOT_DIR / "下_201_400" / "part_201_400.md"),
+# BOOK-SPECIFIC: four volume Markdown chunks of the reference workbook.
+# Replace with your own book's volume/chapter Markdown paths when adapting.
+CHUNK_REL_PATHS: list[tuple[str, str]] = [
+    ("上_001_256", "上_001_256/part_001_256.md"),
+    ("上_257_313", "上_257_313/part_257_313.md"),
+    ("下_001_200", "下_001_200/part_001_200.md"),
+    ("下_201_400", "下_201_400/part_201_400.md"),
+]
+CHUNKS: list[tuple[str, Path]] = [
+    (name, ROOT_DIR / rel) for name, rel in CHUNK_REL_PATHS
 ]
 
 CN_DIGIT = {
@@ -126,17 +139,26 @@ def parse_cn_num(s: str) -> int:
     return -1
 
 
-def load_and_stitch_chunks() -> tuple[list[LineItem], set[str]]:
+def load_and_stitch_chunks(
+    chunks: list[tuple[str, Path]] | None = None,
+) -> tuple[list[LineItem], set[str]]:
     """
     Read all 4 markdown chunks, locate body start (skipping front-matter/TOC),
     rewrite relative image paths to `<chunk>/images/...`, track running page numbers,
     and stitch into a single ordered list of LineItem.
     Also returns the full set of all image paths referenced anywhere in all 4 MDs.
     """
+    active_chunks = CHUNKS if chunks is None else chunks
     all_referenced_images: set[str] = set()
     stitched: list[LineItem] = []
 
-    for chunk_name, md_path in CHUNKS:
+    # BOOK-SPECIFIC: required body-start heading markers for volumes with front-matter/TOC.
+    body_start_markers: dict[str, re.Pattern[str]] = {
+        "上_001_256": re.compile(r"^\s*#\s+第一章\b"),
+        "下_001_200": re.compile(r"^\s*#{1,2}\s+第二十六章\s+直线图形基础\s*$"),
+    }
+
+    for chunk_name, md_path in active_chunks:
         with open(md_path, "r", encoding="utf-8") as f:
             raw_lines = [line.rstrip("\r\n") for line in f]
 
@@ -156,19 +178,21 @@ def load_and_stitch_chunks() -> tuple[list[LineItem], set[str]]:
 
         # Determine TOC end / body start:
         # 上_001_256 starts body at `# 第一章`
-        # 下_001_200 starts body at `## 第二十六章`
+        # 下_001_200 starts body at `## 第二十六章 直线图形基础`
         # 上_257_313 and 下_201_400 are pure continuations (start at index 0)
         start_idx = 0
-        if chunk_name == "上_001_256":
+        marker_re = body_start_markers.get(chunk_name)
+        if marker_re is not None:
+            found_start = False
             for i, line in enumerate(rewritten_lines):
-                if re.match(r"^\s*#\s+第一章\b", line):
+                if marker_re.match(line):
                     start_idx = i
+                    found_start = True
                     break
-        elif chunk_name == "下_001_200":
-            for i, line in enumerate(rewritten_lines):
-                if re.match(r"^\s*#{1,2}\s+第二十六章\s+直线图形基础\s*$", line):
-                    start_idx = i
-                    break
+            if not found_start:
+                raise ValueError(
+                    f"Body start marker not found in chunk {chunk_name} ({md_path})"
+                )
 
         # Track running page number from page_X_ in image filenames
         current_page = 1
@@ -200,49 +224,110 @@ class CleanStream:
     image_summaries: dict[tuple[str, int, str], str] = field(default_factory=dict)
 
 
+DETAILS_OPEN_RE = re.compile(r"<details\b[^>]*>", re.IGNORECASE)
+DETAILS_CLOSE_RE = re.compile(r"</details\s*>", re.IGNORECASE)
+SUMMARY_RE = re.compile(r"<summary\b[^>]*>(.*?)</summary\s*>", re.IGNORECASE)
+
+
 def strip_details_blocks(lines: list[LineItem]) -> CleanStream:
     """
-    Strip `<details>...</details>` blocks while associating each `<summary>` type
-    with the immediately preceding image reference (if any).
+    Strip `<details ...>...</details>` blocks (case-insensitive) while preserving any
+    inline text before `<details>` and associating each `<summary>` type with the
+    immediately preceding image reference (if any). Warns on unclosed `<details>`.
     """
     clean: list[LineItem] = []
     summaries: dict[tuple[str, int, str], str] = {}
     in_details = False
+    details_open_loc: tuple[str, int] | None = None
     last_img_key: tuple[str, int, str] | None = None
     lines_since_img = 999
 
     for item in lines:
-        s = item.text.strip()
-        if not in_details:
-            if "<details>" in s:
-                in_details = True
-                # Handle single-line <details>...</details> just in case
-                if "</details>" in s:
-                    m_sum = re.search(r"<summary>(.*?)</summary>", s)
-                    if m_sum and last_img_key and lines_since_img <= 3:
-                        summaries[last_img_key] = m_sum.group(1).strip()
-                    in_details = False
-                continue
-
+        if not in_details and not DETAILS_OPEN_RE.search(item.text):
             clean.append(item)
             imgs = IMG_RE.findall(item.text)
             if imgs:
                 last_img_key = (item.chunk, item.line_no, imgs[-1])
                 lines_since_img = 0
-            elif s:
+            elif item.text.strip():
                 lines_since_img += 1
-        else:
-            m_sum = re.search(r"<summary>(.*?)</summary>", s)
-            if m_sum and last_img_key and lines_since_img <= 3:
-                summaries[last_img_key] = m_sum.group(1).strip()
-            if "</details>" in s:
-                in_details = False
+            continue
+
+        remaining = item.text
+        kept_parts: list[str] = []
+        emitted_img = False
+
+        while remaining:
+            if not in_details:
+                m_open = DETAILS_OPEN_RE.search(remaining)
+                if not m_open:
+                    if remaining.strip():
+                        kept_parts.append(remaining.strip())
+                    break
+                before = remaining[: m_open.start()]
+                if before.strip():
+                    kept_parts.append(before.strip())
+                    imgs = IMG_RE.findall(before)
+                    if imgs:
+                        last_img_key = (item.chunk, item.line_no, imgs[-1])
+                        lines_since_img = 0
+                        emitted_img = True
+                in_details = True
+                details_open_loc = (item.chunk, item.line_no)
+                remaining = remaining[m_open.end() :]
+            else:
+                m_close = DETAILS_CLOSE_RE.search(remaining)
+                if m_close:
+                    inside = remaining[: m_close.start()]
+                    m_sum = SUMMARY_RE.search(inside)
+                    if m_sum and last_img_key and lines_since_img <= 3:
+                        summaries[last_img_key] = m_sum.group(1).strip()
+                    in_details = False
+                    details_open_loc = None
+                    remaining = remaining[m_close.end() :]
+                else:
+                    m_sum = SUMMARY_RE.search(remaining)
+                    if m_sum and last_img_key and lines_since_img <= 3:
+                        summaries[last_img_key] = m_sum.group(1).strip()
+                    remaining = ""
+
+        if kept_parts:
+            joined = " ".join(kept_parts)
+            clean.append(
+                LineItem(
+                    chunk=item.chunk,
+                    line_no=item.line_no,
+                    page=item.page,
+                    text=joined,
+                )
+            )
+            if not emitted_img:
+                imgs = IMG_RE.findall(joined)
+                if imgs:
+                    last_img_key = (item.chunk, item.line_no, imgs[-1])
+                    lines_since_img = 0
+                else:
+                    lines_since_img += 1
+
+    if in_details:
+        open_chunk, open_line = details_open_loc or ("unknown", 0)
+        print(
+            f"[WARN] Unclosed <details> block detected (started at chunk={open_chunk}, line={open_line})",
+            file=sys.stderr,
+        )
 
     return CleanStream(items=clean, image_summaries=summaries)
 
 
 UNCLOSED_COMP_TAIL_RE = re.compile(
     r"\s*([（(](?:19\d{2}|20[0-2]\d)\s*(?:[年·.\s]|MO)[^()（）$\n]{1,50})$"
+)
+COMP_EXPLICIT_PREFIX_RE = re.compile(
+    r"^(?:(?:19\d{2}|20[0-2]\d)\s*(?:[年·.\s]|MO)|第\s*[一二三四五六七八九十百0-9]+\s*届|MO\s*\d{4})"
+)
+COMP_MATH_CONDITION_RE = re.compile(
+    r"(?:每人|只能|必须|至少|至多|分别|一共|共有|共\s*(?:\d|[一二三四五六七八九十])|"
+    r"不同|相同|均|每名|每个|不能|不得|可以|等于|大于|小于|且|或)"
 )
 
 
@@ -252,6 +337,9 @@ def is_competition_paren(inner: str, open_bracket: str = "(") -> bool:
         return False
     if open_bracket == "《" and inner == "九章算术":
         return False
+    if not COMP_EXPLICIT_PREFIX_RE.search(inner):
+        if inner.endswith("。") or COMP_MATH_CONDITION_RE.search(inner):
+            return False
     return bool(COMP_STRICT_RE.search(inner))
 
 
@@ -347,7 +435,7 @@ def clean_question_and_collect_images(
     items: list[LineItem],
     summaries_map: dict[tuple[str, int, str], str],
     strip_prefix_mode: str,
-) -> tuple[str, list[str], list[str], list[str], list[int]]:
+) -> tuple[str, list[str], list[str], list[str], list[int], list[str]]:
     """
     Extract images, summaries, captions, pages, and produce clean neutral question text.
     strip_prefix_mode: 'example' or 'exercise'
@@ -414,7 +502,7 @@ def clean_question_and_collect_images(
     else:
         pages = sorted(set(pages))
 
-    return cleaned_text, images, captions, img_summaries, pages, stripped_sources  # type: ignore
+    return cleaned_text, images, captions, img_summaries, pages, stripped_sources
 
 
 def extract_solution_text_and_images(
@@ -884,15 +972,58 @@ class TaxonomyMapper:
     def __init__(self, tax: dict[str, Any]):
         self.tax = tax
         self.chapter_to_domain: dict[int, str] = {}
-        for d in tax["domains"]:
-            for ch in d["book_chapters"]:
-                self.chapter_to_domain[int(ch)] = d["name"]
+        self.chapter_candidate_topics: dict[int, list[str]] = {}
 
-        self.domain_topics: dict[str, list[dict[str, Any]]] = tax["topics"]
+        domains_list = tax.get("domains") or []
+        domain_names: list[str] = []
+        for d in domains_list:
+            if not isinstance(d, dict) or not d.get("name"):
+                continue
+            d_name = str(d["name"])
+            domain_names.append(d_name)
+            for ch in d.get("book_chapters") or []:
+                self.chapter_to_domain[int(ch)] = d_name
+
+        # Support top-level chapter_mapping (int or str chapter keys) with optional candidate_topics
+        chapter_mapping = tax.get("chapter_mapping") or {}
+        if isinstance(chapter_mapping, dict):
+            for raw_ch, cfg in chapter_mapping.items():
+                try:
+                    ch_num = int(raw_ch)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(cfg, dict):
+                    mapped_domain = cfg.get("domain")
+                    if mapped_domain:
+                        self.chapter_to_domain[ch_num] = str(mapped_domain)
+                    cand_topics = cfg.get("candidate_topics")
+                    if isinstance(cand_topics, list):
+                        cleaned_cands = [str(t) for t in cand_topics if t]
+                        if cleaned_cands:
+                            self.chapter_candidate_topics[ch_num] = cleaned_cands
+                elif isinstance(cfg, str) and cfg:
+                    self.chapter_to_domain[ch_num] = cfg
+
+        if "计算" in domain_names:
+            self.default_domain = "计算"
+        elif domain_names:
+            self.default_domain = domain_names[0]
+        else:
+            self.default_domain = "计算"
+
+        self.domain_topics: dict[str, list[dict[str, Any]]] = tax.get("topics") or {}
         self.format_rules: list[tuple[str, list[re.Pattern[str]]]] = []
-        # Order matters: check 计算题, 操作构造题, 判断说理题, 填空题, 解答题
-        fmt_by_name = {f["name"]: f for f in tax["format"]}
-        for fname in ["计算题", "操作构造题", "判断说理题", "填空题", "解答题"]:
+        # Order matters: check 计算题, 操作构造题, 判断说理题, 填空题, 解答题 first
+        fmt_by_name = {
+            f["name"]: f
+            for f in (tax.get("format") or [])
+            if isinstance(f, dict) and f.get("name")
+        }
+        priority_formats = ["计算题", "操作构造题", "判断说理题", "填空题", "解答题"]
+        ordered_formats = priority_formats + [
+            fname for fname in fmt_by_name if fname not in priority_formats
+        ]
+        for fname in ordered_formats:
             if fname in fmt_by_name:
                 pats = [re.compile(p) for p in fmt_by_name[fname].get("regex_hints", [])]
                 self.format_rules.append((fname, pats))
@@ -905,13 +1036,13 @@ class TaxonomyMapper:
         source_images: list[str],
         ocr_summaries: list[str],
     ) -> dict[str, Any]:
-        domain = self.chapter_to_domain.get(chapter, "计算")
+        domain = self.chapter_to_domain.get(chapter, self.default_domain)
         topics_pool = self.domain_topics.get(domain, [])
 
         # Candidate topics matching chapter/section
         candidates: list[str] = []
-        # Normalize section for matching (also check cross_ref like 35.3 in 逻辑推理)
         all_pools = list(topics_pool)
+        # BOOK-SPECIFIC: section 35.3 in the reference book cross-references 逻辑推理
         if section.startswith("35.3"):
             all_pools = self.domain_topics.get("逻辑推理", []) + all_pools
 
@@ -919,14 +1050,16 @@ class TaxonomyMapper:
             # 1. Exact or prefix match (e.g., section='1.1.1' matches '1.1', or section='4.2.1' matches '4.2.1')
             for t in all_pools:
                 for c in t.get("chapters", []):
-                    if section == c or section.startswith(c + "."):
+                    c_str = str(c)
+                    if section == c_str or section.startswith(c_str + "."):
                         if t["name"] not in candidates:
                             candidates.append(t["name"])
             # 2. If none, check if topic chapter is sub-section of current section (e.g. section='4.2' matches '4.2.1')
             if not candidates:
                 for t in all_pools:
                     for c in t.get("chapters", []):
-                        if c.startswith(section + "."):
+                        c_str = str(c)
+                        if c_str.startswith(section + "."):
                             if t["name"] not in candidates:
                                 candidates.append(t["name"])
 
@@ -935,11 +1068,16 @@ class TaxonomyMapper:
         if not candidates:
             for t in topics_pool:
                 for c in t.get("chapters", []):
-                    if c == ch_str or c.startswith(ch_str + "."):
+                    c_str = str(c)
+                    if c_str == ch_str or c_str.startswith(ch_str + "."):
                         if t["name"] not in candidates:
                             candidates.append(t["name"])
 
-        # 4. Fallback: all topics of domain
+        # 4. Explicit candidate_topics from top-level chapter_mapping
+        if not candidates and chapter in self.chapter_candidate_topics:
+            candidates = list(self.chapter_candidate_topics[chapter])
+
+        # 5. Fallback: all topics of domain
         if not candidates:
             candidates = [t["name"] for t in topics_pool]
 
@@ -968,11 +1106,8 @@ class TaxonomyMapper:
                 question,
             ):
                 visual_hint = "数阵与棋盘"
-            elif "flowchart" in ocr_summaries or domain in ("行程", "逻辑推理") or re.search(
-                r"路线|天平|流程图|示意图|车站|路程", question
-            ):
-                visual_hint = "示意图与路线图"
             else:
+                # Default visual type for diagrams, flowcharts, route maps, and illustrations
                 visual_hint = "示意图与路线图"
 
         return {
@@ -1036,7 +1171,10 @@ def run_prechecks(
     question: str,
     source_images: list[str],
     book_solution_hint: str,
+    *,
+    root_dir: Path | None = None,
 ) -> list[str]:
+    effective_root = ROOT_DIR if root_dir is None else root_dir
     flags: list[str] = []
 
     if (
@@ -1050,7 +1188,7 @@ def run_prechecks(
         flags.append("UNBALANCED_LATEX")
 
     for img in source_images:
-        if not (ROOT_DIR / img).is_file():
+        if not (effective_root / img).is_file():
             flags.append("BROKEN_IMAGE_PATH")
             break
 
@@ -1067,14 +1205,21 @@ def run_prechecks(
     return flags
 
 
-def build_equation_table_index(all_referenced_images: set[str]) -> dict[str, dict[str, list[str]]]:
+def build_equation_table_index(
+    all_referenced_images: set[str],
+    *,
+    root_dir: Path | None = None,
+    chunks: list[tuple[str, Path]] | None = None,
+) -> dict[str, dict[str, list[str]]]:
     """
     Scan all 4 chunk `images/` directories for unreferenced `*_equation_*.jpg`
     and `*_table_*.jpg`, grouped as `chunk -> page -> [relative_paths]`.
     """
+    effective_root = ROOT_DIR if root_dir is None else root_dir
+    active_chunks = CHUNKS if chunks is None else chunks
     index: dict[str, dict[str, list[str]]] = {}
-    for chunk_name, _ in CHUNKS:
-        img_dir = ROOT_DIR / chunk_name / "images"
+    for chunk_name, _ in active_chunks:
+        img_dir = effective_root / chunk_name / "images"
         if not img_dir.is_dir():
             continue
         by_page: dict[int, list[str]] = defaultdict(list)
@@ -1094,18 +1239,42 @@ def build_equation_table_index(all_referenced_images: set[str]) -> dict[str, dic
     return index
 
 
-def extract_all() -> None:
-    if not STAGING_DIR.is_dir():
-        STAGING_DIR.mkdir(parents=True, exist_ok=True)
-    tax = load_taxonomy(TAXONOMY_PATH)
+def extract_all(
+    *,
+    root_dir: Path | None = None,
+    staging_dir: Path | None = None,
+    taxonomy_path: Path | None = None,
+    chunks: list[tuple[str, Path]] | None = None,
+) -> None:
+    effective_root = ROOT_DIR if root_dir is None else root_dir
+    effective_staging = (
+        staging_dir
+        if staging_dir is not None
+        else (effective_root / "staging" if root_dir is not None else STAGING_DIR)
+    )
+    effective_taxonomy = (
+        taxonomy_path
+        if taxonomy_path is not None
+        else (effective_root / "taxonomy.yaml" if root_dir is not None else TAXONOMY_PATH)
+    )
+    if chunks is not None:
+        effective_chunks = chunks
+    elif root_dir is not None:
+        effective_chunks = [(name, effective_root / rel) for name, rel in CHUNK_REL_PATHS]
+    else:
+        effective_chunks = CHUNKS
+
+    if not effective_staging.is_dir():
+        effective_staging.mkdir(parents=True, exist_ok=True)
+    tax = load_taxonomy(effective_taxonomy)
     mapper = TaxonomyMapper(tax)
 
-    stitched, all_referenced_images = load_and_stitch_chunks()
+    stitched, all_referenced_images = load_and_stitch_chunks(effective_chunks)
     clean_stream = strip_details_blocks(stitched)
     items = clean_stream.items
     summaries_map = clean_stream.image_summaries
 
-    # Identify all chapters
+    # Identify all chapters (BOOK-SPECIFIC: reference workbook has chapters 1..40)
     chapters_meta: dict[int, str] = {}
     chapter_records: dict[int, list[dict[str, Any]]] = {ch: [] for ch in range(1, 41)}
     pair_stats: list[dict[str, Any]] = []
@@ -1124,10 +1293,21 @@ def extract_all() -> None:
         m_ch = CHAPTER_RE.match(s)
         if m_ch:
             ch_num = parse_cn_num(m_ch.group(1))
+            # BOOK-SPECIFIC: chapters 1..40 supported in this reference extractor
             if 1 <= ch_num <= 40:
                 current_chapter = ch_num
                 current_chapter_title = re.sub(r"^#{1,6}\s*", "", s).strip()
                 chapters_meta[ch_num] = current_chapter_title
+                current_section = ""
+                current_section_title = ""
+            else:
+                print(
+                    f"[WARN] Chapter number {ch_num} out of supported range 1..40 "
+                    f"at {items[i].chunk}:{items[i].line_no} ({s!r}); resetting chapter context.",
+                    file=sys.stderr,
+                )
+                current_chapter = 0
+                current_chapter_title = ""
                 current_section = ""
                 current_section_title = ""
             i += 1
@@ -1206,6 +1386,7 @@ def extract_all() -> None:
                     qdata["question"],
                     qdata["source_images"],
                     ans_text,
+                    root_dir=effective_root,
                 )
                 chapter_records[current_chapter].append({
                     "id": rec_id,
@@ -1308,7 +1489,9 @@ def extract_all() -> None:
                 imgs,
                 sums,
             )
-            flags = run_prechecks(current_chapter, q_text, imgs, sol_text)
+            flags = run_prechecks(
+                current_chapter, q_text, imgs, sol_text, root_dir=effective_root
+            )
             chapter_records[current_chapter].append({
                 "id": rec_id,
                 "chapter": current_chapter,
@@ -1343,9 +1526,10 @@ def extract_all() -> None:
     flag_ids: dict[str, list[str]] = defaultdict(list)
     chapter_summary: list[dict[str, Any]] = []
 
+    # BOOK-SPECIFIC: write ch01_raw.jsonl .. ch40_raw.jsonl for the 40-chapter reference workbook
     for ch in range(1, 41):
         recs = chapter_records[ch]
-        out_path = STAGING_DIR / f"ch{ch:02d}_raw.jsonl"
+        out_path = effective_staging / f"ch{ch:02d}_raw.jsonl"
         with open(out_path, "w", encoding="utf-8") as f:
             for rec in recs:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1369,6 +1553,7 @@ def extract_all() -> None:
                 flag_counter[fl] += 1
                 flag_ids[fl].append(r["id"])
 
+        # BOOK-SPECIFIC: known structural notes for ch26 (concept-only) and ch40 (missing answer vol)
         note = ""
         if len(recs) == 0:
             note = "该章为平面几何公理与基础概念阐述章（点、线、角定义及基本定理证明），原书正文无独立例题与真题重现。"
@@ -1385,8 +1570,10 @@ def extract_all() -> None:
         })
 
     # Equation / table index
-    eq_tb_index = build_equation_table_index(all_referenced_images)
-    with open(STAGING_DIR / "equation_table_index.json", "w", encoding="utf-8") as f:
+    eq_tb_index = build_equation_table_index(
+        all_referenced_images, root_dir=effective_root, chunks=effective_chunks
+    )
+    with open(effective_staging / "equation_table_index.json", "w", encoding="utf-8") as f:
         json.dump(eq_tb_index, f, ensure_ascii=False, indent=2)
 
     eq_tb_counts = {
@@ -1396,7 +1583,7 @@ def extract_all() -> None:
 
     report = {
         "total_questions": total_questions,
-        "total_chapters": 40,
+        "total_chapters": 40,  # BOOK-SPECIFIC
         "zero_question_chapters": [c["chapter"] for c in chapter_summary if c["count"] == 0],
         "total_source_images": total_images,
         "questions_with_images": questions_with_images,
@@ -1416,7 +1603,7 @@ def extract_all() -> None:
         "chapters": chapter_summary,
     }
 
-    with open(STAGING_DIR / "extract_report.json", "w", encoding="utf-8") as f:
+    with open(effective_staging / "extract_report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
     print(f"Extraction complete: {total_questions} questions across 40 chapters.")
@@ -1426,5 +1613,42 @@ def extract_all() -> None:
     print(f"Unreferenced equation/table crops: {eq_tb_counts}")
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Reference Stage 1 extractor for OCR math textbooks (adapt per book)."
+    )
+    parser.add_argument(
+        "--root-dir",
+        type=Path,
+        default=None,
+        help="Project workspace root directory (default: cwd if staging/ or taxonomy.yaml exists, else script grandparent).",
+    )
+    parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=None,
+        help="Output staging directory (default: <root-dir>/staging).",
+    )
+    parser.add_argument(
+        "--taxonomy",
+        type=Path,
+        default=None,
+        help="Path to taxonomy.yaml (default: <root-dir>/taxonomy.yaml).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = parse_args(argv)
+    extract_all(
+        root_dir=args.root_dir,
+        staging_dir=args.staging_dir,
+        taxonomy_path=args.taxonomy,
+    )
+    return 0
+
+
 if __name__ == "__main__":
-    extract_all()
+    raise SystemExit(main())

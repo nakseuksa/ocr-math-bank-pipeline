@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+SCRIPT_VERSION = "1.1.0"
 
 
 def detect_default_root_dir() -> Path:
@@ -55,7 +56,7 @@ CHOICE_LABEL_RE = re.compile(r"(?m)^\s*[A-D]\s*\.\s*")
 COMBO_RE = re.compile(r"(?<![A-Za-z])[A-Z]{2,6}(?![A-Za-z])")
 SINGLE_CAP_RE = re.compile(r"(?<![A-Za-z])[A-Z](?![A-Za-z])")
 CIRCLED_RE = re.compile(r"[\u2460-\u2473]")  # ① .. ⑳
-NUMBER_RE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])")
+NUMBER_RE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?!\d|\.\d)")
 
 
 def _collapse_spaced_caps_in_math(text: str) -> str:
@@ -216,6 +217,44 @@ def discover_chapters(staging_dir: Path) -> list[int]:
     return sorted(set(chapters))
 
 
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read a UTF-8 JSONL file, reporting path:lineno on invalid JSON or non-object rows."""
+    records: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON at {path}:{lineno}: {exc.msg}"
+                ) from exc
+            if not isinstance(rec, dict):
+                raise ValueError(
+                    f"Expected JSON object at {path}:{lineno}, got {type(rec).__name__}"
+                )
+            records.append(rec)
+    return records
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON via unique sibling temp file, fsync, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def process_chapter(
     chapter: int,
     staging_dir: Path,
@@ -225,11 +264,7 @@ def process_chapter(
     if not raw_path.is_file():
         raise FileNotFoundError(f"Missing raw chapter file: {raw_path}")
 
-    raw_records: list[dict[str, Any]] = []
-    with raw_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                raw_records.append(json.loads(line))
+    raw_records = load_jsonl(raw_path)
 
     audited_records = [audit_record(r) for r in raw_records]
     suspect_ids = [r["id"] for r in audited_records if r["is_suspect"]]
@@ -244,10 +279,8 @@ def process_chapter(
         "records": audited_records,
     }
 
-    output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / f"ch{chapter:02d}_symbol_audit.json"
-    with out_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    atomic_write_json(out_path, payload)
 
     return payload
 
@@ -285,6 +318,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args(argv)
     root_dir: Path = args.root_dir or detect_default_root_dir()
     staging_dir: Path = args.staging_dir or (root_dir / "staging")

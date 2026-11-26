@@ -64,9 +64,13 @@ python <skill_dir>/scripts/init_project.py --root <workspace> --book-name "<书�
 
 ### Step 2：编写并验收本项目 Stage 1 抽取脚本
 
-参照 [Stage 1 抽取实战指南](./references/stage1_extractor_guide.md) 与 [抽取参考实现](./examples/extract_raw_reference.py) 定制 `<workspace>/scripts/extract_raw.py` 及 `tests/test_extract_raw.py`，执行并验证基线全绿：
+参照 [Stage 1 抽取实战指南](./references/stage1_extractor_guide.md) 与 [抽取参考实现](./examples/extract_raw_reference.py)，在 `<workspace>` 中定制本书 `scripts/extract_raw.py` 及本书专属单元测试（`tests/test_extract_raw.py`、`tests/test_stage2_stage3.py`，由本步骤按新书结构编写）；技能包通用脚本本身自带内置自测 `python <skill_dir>/scripts/test_skill_pipeline.py -v`：
 
 ```powershell
+# 1. 运行技能包内置通用自测（不依赖具体书目）
+python <skill_dir>/scripts/test_skill_pipeline.py -v
+
+# 2. 执行本书 Stage 1 抽取并运行工作区自建测试
 python scripts/extract_raw.py
 python -m unittest tests/test_extract_raw.py tests/test_stage2_stage3.py -v
 ```
@@ -76,6 +80,8 @@ python -m unittest tests/test_extract_raw.py tests/test_stage2_stage3.py -v
 ```powershell
 python <skill_dir>/scripts/init_project.py --root <workspace> --plan-waves --wave-target-qs 250
 ```
+
+> 若 `staging/waves.json` 已存在，`init_project.py --plan-waves` 默认跳过不覆盖，防止改变 `wave_N` 映射导致与 `staging/wave_state.json` 错位；确需重新规划时请显式追加 `--force`。
 
 ### Step 4：试点 2 章压测闭环（选 1 轻图章 + 1 重图章）
 
@@ -136,7 +142,7 @@ python scripts/validate_enriched.py --chapters 27 --merge-shards
 # 3. 拆分导出至 output/ 与 flagged/（重图/无flagged章自动清理旧目录）
 python scripts/export_output.py --chapters 27
 
-# 4. 全量自动化测试与回归套件（每波次收口必跑，然后 /compact）
+# 4. 本书工作区自建测试与回归套件（每波次收口必跑，然后 /compact）
 python -m unittest tests/test_extract_raw.py tests/test_stage2_stage3.py -v
 python -m unittest discover -s tests/regression -p "repro_*.py" -v
 ```

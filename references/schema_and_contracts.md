@@ -54,9 +54,14 @@
 `validate_enriched.py` 会直接拦截以下残留：
 - 不得含 `<details` / `</details` / `<summary` / `</summary`
 - 不得含 `#{1,6}\s*解析`
-- 不得含 `答案[:：]`
+- 不得含 `答案[:：]`（题干中合法的填空占位符如 `答案：____`、`答案：（ ）` 除外）
 - 不得以 `^\s*例\s*\d+` 开头
 - 不得含 Markdown 图片语法 `!\[[^\]]*\]\([^)]+\)`
+
+### raw 基线不可变字段对账与路径边界防护
+`validate_enriched.py` 会按 `id` 与 `staging/chXX_raw.jsonl` 逐题对账并校验图片路径安全性：
+- **不可变字段对账**：`chapter`、`chapter_title`、`source_images`（及双方均存在时的 `book_solution_hint`）必须与 raw 基线完全一致；`audit.status` 为 `pass` 或 `flagged` 时，`question` 必须与 raw 原文一致；`audit.status == "auto_fixed"` 时，`audit.original_question` 必须等于 raw 原文且 `question != original_question`。
+- **`source_images` 路径边界防护**：所有相对路径必须解析在工作区根目录内，拒绝空路径、绝对路径、Windows 盘符/UNC 路径、`..` 路径段及越界符号链接（`export_output.py` 在拷贝图片前同样执行该防护，即使 `--skip-validate` 也生效）。
 
 ### `tags` 7 字段规范
 
@@ -79,7 +84,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`pass`** | `true`（`bool`） | `false` / 可选 | `null` | `null` | `null` |
 | **`auto_fixed`** | `true`（`bool`） | **必须 `true`** | **非空字符串且 `!= question`** | **非空字符串** | `null` |
-| **`flagged`** | `false`（通常） | `false` | `null` | `null` | **非空字符串（说明具体缺陷）** |
+| **`flagged`** | `false`（`bool`） | `false` / 可选 | `null` | `null` | **非空字符串（说明具体缺陷）** |
 
 > 可附加 `audit.note`（字符串）记录验算过程与核对摘要，便于 Reviewer 复核。
 
@@ -148,7 +153,7 @@ images:
 ## 4. `staging/waves.json` 与 `staging/wave_state.json`
 
 ### `staging/waves.json`（波次规划文件）
-由 `init_project.py --plan-waves` 自动生成，供通用 `wave_workflow.py` 读取各波次章节分配；`waves` 下各波次键的值为整数章节数组（如 `"1": [2, 3, 4]`），波次与分章统计信息存放在 `wave_summaries` 与 `chapter_stats` 中（注：`wave_workflow.py` 亦兼容手写对象 `{"chapters": [...]}`）：
+由 `init_project.py --plan-waves` 自动生成（若文件已存在，默认跳过不覆盖，需显式传 `--force` 覆写以防与 `wave_state.json` 发生波次号错位），供通用 `wave_workflow.py` 读取各波次章节分配；`waves` 下各波次键的值为整数章节数组（如 `"1": [2, 3, 4]`），波次与分章统计信息存放在 `wave_summaries` 与 `chapter_stats` 中（注：`wave_workflow.py` 亦兼容手写对象 `{"chapters": [...]}`）：
 
 ```json
 {

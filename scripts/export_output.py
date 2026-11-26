@@ -21,13 +21,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+SCRIPT_VERSION = "1.1.0"
 
 # Allow importing sibling validate_enriched when invoked as script or module
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -36,13 +40,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from validate_enriched import (  # noqa: E402
     detect_default_root_dir,
+    discover_enriched_chapters,
     load_jsonl,
     load_taxonomy,
+    merge_chapter_shards,
     validate_chapter,
+    validate_source_image_path,
 )
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT_DIR = detect_default_root_dir()
 CHAPTER_PREFIX_RE = re.compile(r"^\s*第\s*[一二三四五六七八九十百零0-9]+\s*章\s*")
@@ -144,17 +148,26 @@ def _write_chapter_bundle(
         md_images: list[str] = []
 
         for idx, src_rel in enumerate(rec["source_images"], start=1):
-            src_file = root_dir / src_rel
+            src_file, path_err = validate_source_image_path(src_rel, root_dir)
+            if path_err is not None or src_file is None:
+                raise ValueError(
+                    f"{qid}: invalid source_image ({src_rel!r}): {path_err}"
+                )
+            if not src_file.is_file():
+                raise FileNotFoundError(
+                    f"{qid}: missing source_image on disk: {src_rel}"
+                )
             ext = src_file.suffix or ".jpg"
             dest_name = f"{qid}_{idx}{ext}"
             shutil.copy2(src_file, images_dir / dest_name)
             jsonl_images.append(f"images/{dest_name}")
             md_images.append(f"../images/{dest_name}")
 
+        clean_question = rec["question"].strip()
         delivered: dict[str, Any] = {
             "id": qid,
             "chapter": rec["chapter"],
-            "question": rec["question"],
+            "question": clean_question,
             "images": jsonl_images,
             "tags": rec["tags"],
         }
@@ -177,13 +190,21 @@ def _write_chapter_bundle(
     (target_dir / "problems.jsonl").write_text(jsonl_text, encoding="utf-8")
 
 
-def _remove_stale_chapter_dirs(base_dir: Path, chapter: int) -> None:
+def _find_existing_chapter_dirs(base_dir: Path, chapter: int) -> list[Path]:
+    """Return existing `chXX_*` directories inside `base_dir` (never hidden `.tmp_*`/`.bak_*`)."""
     if not base_dir.is_dir():
-        return
+        return []
     prefix = f"ch{chapter:02d}_"
-    for entry in base_dir.iterdir():
-        if entry.is_dir() and entry.name.startswith(prefix):
-            shutil.rmtree(entry)
+    return sorted(
+        entry
+        for entry in base_dir.iterdir()
+        if entry.is_dir() and entry.name.startswith(prefix)
+    )
+
+
+def _remove_stale_chapter_dirs(base_dir: Path, chapter: int) -> None:
+    for entry in _find_existing_chapter_dirs(base_dir, chapter):
+        shutil.rmtree(entry)
 
 
 def export_chapter_split(
@@ -194,15 +215,50 @@ def export_chapter_split(
     flagged_dir: Path,
     taxonomy_path: Path,
     skip_validate: bool = False,
+    merge_shards: bool = False,
 ) -> dict[str, Any] | None:
+    if type(chapter) is not int or not (1 <= chapter <= 99):
+        raise ValueError(f"Invalid chapter number: {chapter!r} (expected int 1..99)")
+
     enriched_path = staging_dir / "enriched" / f"ch{chapter:02d}_enriched.jsonl"
-    if not enriched_path.is_file():
-        raise FileNotFoundError(f"Missing enriched file: {enriched_path}")
+    shards_dir = staging_dir / "enriched" / "shards"
+    shard_files = (
+        sorted(shards_dir.glob(f"ch{chapter:02d}_p*.jsonl"))
+        if shards_dir.is_dir()
+        else []
+    )
 
     if not skip_validate:
+        if not merge_shards and shard_files:
+            if not enriched_path.is_file():
+                raise ValueError(
+                    f"ch{chapter:02d}: shard file(s) exist without {enriched_path.name}; "
+                    f"run validate_enriched.py --chapters {chapter} --merge-shards first "
+                    f"or pass --merge-shards"
+                )
+            enriched_mtime_ns = enriched_path.stat().st_mtime_ns
+            newer_shards = [
+                p.name
+                for p in shard_files
+                if p.stat().st_mtime_ns > enriched_mtime_ns
+            ]
+            if newer_shards:
+                raise ValueError(
+                    f"ch{chapter:02d}: shard file(s) {newer_shards} are newer than "
+                    f"{enriched_path.name}; run validate_enriched.py --chapters {chapter} "
+                    f"--merge-shards first or pass --merge-shards"
+                )
+
+        if not enriched_path.is_file() and not (merge_shards and shard_files):
+            raise FileNotFoundError(f"Missing enriched file: {enriched_path}")
+
         spec = load_taxonomy(taxonomy_path)
         records, errors = validate_chapter(
-            chapter, staging_dir=staging_dir, spec=spec, root_dir=root_dir
+            chapter,
+            staging_dir=staging_dir,
+            spec=spec,
+            root_dir=root_dir,
+            merge_shards=merge_shards,
         )
         if errors:
             raise ValueError(
@@ -210,6 +266,10 @@ def export_chapter_split(
                 + "\n  ".join(errors)
             )
     else:
+        if merge_shards and shard_files:
+            enriched_path = merge_chapter_shards(chapter, staging_dir)
+        if not enriched_path.is_file():
+            raise FileNotFoundError(f"Missing enriched file: {enriched_path}")
         records = load_jsonl(enriched_path)
 
     if not records:
@@ -221,10 +281,6 @@ def export_chapter_split(
     ch_out_dir = output_dir / f"ch{chapter:02d}_{short_name}"
     ch_flag_dir = flagged_dir / f"ch{chapter:02d}_{short_name}"
 
-    # Clean any existing chapter directories before rebuilding to avoid ghost files
-    _remove_stale_chapter_dirs(output_dir, chapter)
-    _remove_stale_chapter_dirs(flagged_dir, chapter)
-
     clean_records = [
         r for r in records if r["audit"]["status"] in {"pass", "auto_fixed"}
     ]
@@ -232,12 +288,70 @@ def export_chapter_split(
         r for r in records if r["audit"]["status"] == "flagged"
     ]
 
-    _write_chapter_bundle(ch_out_dir, clean_records, root_dir, is_flagged=False)
-
-    exported_flag_dir: Path | None = None
+    # Phase A: Build complete bundles inside hidden staging dirs on the same filesystem
+    token = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out_dir = output_dir / f".tmp_ch{chapter:02d}_{token}"
+    tmp_flag_dir: Path | None = None
     if flagged_records:
-        _write_chapter_bundle(ch_flag_dir, flagged_records, root_dir, is_flagged=True)
-        exported_flag_dir = ch_flag_dir
+        flagged_dir.mkdir(parents=True, exist_ok=True)
+        tmp_flag_dir = flagged_dir / f".tmp_ch{chapter:02d}_{token}"
+
+    try:
+        _write_chapter_bundle(tmp_out_dir, clean_records, root_dir, is_flagged=False)
+        if tmp_flag_dir is not None:
+            _write_chapter_bundle(
+                tmp_flag_dir, flagged_records, root_dir, is_flagged=True
+            )
+    except BaseException:
+        shutil.rmtree(tmp_out_dir, ignore_errors=True)
+        if tmp_flag_dir is not None:
+            shutil.rmtree(tmp_flag_dir, ignore_errors=True)
+        raise
+
+    # Phase B: Atomically swap existing chapter dirs -> backups and promote staged dirs
+    backups: list[tuple[Path, Path]] = []
+    promoted: list[Path] = []
+    try:
+        bak_idx = 0
+        for base_dir in (output_dir, flagged_dir):
+            for existing in _find_existing_chapter_dirs(base_dir, chapter):
+                bak_path = base_dir / f".bak_ch{chapter:02d}_{token}_{bak_idx}"
+                bak_idx += 1
+                os.replace(existing, bak_path)
+                backups.append((existing, bak_path))
+
+        os.replace(tmp_out_dir, ch_out_dir)
+        promoted.append(ch_out_dir)
+
+        exported_flag_dir: Path | None = None
+        if tmp_flag_dir is not None:
+            os.replace(tmp_flag_dir, ch_flag_dir)
+            promoted.append(ch_flag_dir)
+            exported_flag_dir = ch_flag_dir
+    except BaseException:
+        for p_dir in reversed(promoted):
+            shutil.rmtree(p_dir, ignore_errors=True)
+        if tmp_out_dir.exists():
+            shutil.rmtree(tmp_out_dir, ignore_errors=True)
+        if tmp_flag_dir is not None and tmp_flag_dir.exists():
+            shutil.rmtree(tmp_flag_dir, ignore_errors=True)
+        for orig_path, bak_path in reversed(backups):
+            if bak_path.exists() and not orig_path.exists():
+                try:
+                    os.replace(bak_path, orig_path)
+                except OSError:
+                    pass
+        raise
+
+    for _, bak_path in backups:
+        try:
+            shutil.rmtree(bak_path)
+        except OSError as exc:
+            print(
+                f"[WARN] ch{chapter:02d}: failed to remove backup dir {bak_path}: {exc}",
+                file=sys.stderr,
+            )
 
     return {
         "output_dir": ch_out_dir,
@@ -255,6 +369,7 @@ def export_chapter(
     taxonomy_path: Path,
     skip_validate: bool = False,
     flagged_dir: Path | None = None,
+    merge_shards: bool = False,
 ) -> Path | None:
     resolved_flagged = flagged_dir if flagged_dir is not None else (root_dir / "flagged")
     res = export_chapter_split(
@@ -265,6 +380,7 @@ def export_chapter(
         flagged_dir=resolved_flagged,
         taxonomy_path=taxonomy_path,
         skip_validate=skip_validate,
+        merge_shards=merge_shards,
     )
     return res["output_dir"] if res is not None else None
 
@@ -276,6 +392,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--chapters", nargs="+", type=int, help="Chapter numbers to export.")
     parser.add_argument(
         "--all", action="store_true", help="Export all chapters present in staging/enriched."
+    )
+    parser.add_argument(
+        "--merge-shards",
+        action="store_true",
+        help="Merge staging/enriched/shards/chXX_p*.jsonl before validation and export.",
     )
     parser.add_argument(
         "--root-dir",
@@ -292,6 +413,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     args = parse_args(argv)
     root_dir: Path = args.root_dir or detect_default_root_dir()
     staging_dir: Path = args.staging_dir or (root_dir / "staging")
@@ -300,11 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     taxonomy_path: Path = args.taxonomy or (root_dir / "taxonomy.yaml")
 
     if args.all:
-        enr_dir = staging_dir / "enriched"
-        chapters = (
-            sorted(int(p.name[2:4]) for p in enr_dir.glob("ch[0-9][0-9]_enriched.jsonl"))
-            if enr_dir.is_dir()
-            else []
+        chapters = discover_enriched_chapters(
+            staging_dir, include_shards=args.merge_shards
         )
     elif args.chapters:
         chapters = sorted(set(args.chapters))
@@ -316,16 +437,29 @@ def main(argv: list[str] | None = None) -> int:
         print("[ERROR] No enriched chapters found to export.", file=sys.stderr)
         return 1
 
+    failed: list[tuple[int, str]] = []
     for ch in chapters:
-        res = export_chapter_split(
-            ch,
-            root_dir=root_dir,
-            staging_dir=staging_dir,
-            output_dir=output_dir,
-            flagged_dir=flagged_dir,
-            taxonomy_path=taxonomy_path,
-            skip_validate=args.skip_validate,
-        )
+        if not 1 <= ch <= 99:
+            msg = f"Invalid chapter number: {ch} (expected 1..99)"
+            failed.append((ch, msg))
+            print(f"[ERROR] ch{ch}: {msg}", file=sys.stderr)
+            continue
+        try:
+            res = export_chapter_split(
+                ch,
+                root_dir=root_dir,
+                staging_dir=staging_dir,
+                output_dir=output_dir,
+                flagged_dir=flagged_dir,
+                taxonomy_path=taxonomy_path,
+                skip_validate=args.skip_validate,
+                merge_shards=args.merge_shards,
+            )
+        except Exception as exc:
+            failed.append((ch, str(exc)))
+            print(f"[ERROR] ch{ch:02d}: {exc}", file=sys.stderr)
+            continue
+
         if res is None:
             print(f"[SKIP] ch{ch:02d}: 0 questions")
         else:
@@ -343,6 +477,17 @@ def main(argv: list[str] | None = None) -> int:
                     f"[WARN] ch{ch:02d}: all {res['flagged_count']} question(s) were flagged; "
                     f"{res['output_dir'] / 'problems.jsonl'} has 0 lines."
                 )
+
+    if failed:
+        print(
+            f"[FAILED] {len(failed)} chapter(s) failed to export:",
+            file=sys.stderr,
+        )
+        for ch, reason in failed:
+            label = f"ch{ch:02d}" if 1 <= ch <= 99 else f"ch{ch}"
+            print(f"  - {label}: {reason}", file=sys.stderr)
+        return 1
+
     return 0
 
 

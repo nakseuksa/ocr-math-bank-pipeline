@@ -31,6 +31,8 @@ Six non-negotiable rules (read-only baseline, pure stems, strict `flagged` isola
 
 ```
 SKILL.md                              # skill entry: rules, SOP roadmap, quick-start commands
+requirements.txt                      # runtime Python dependencies (PyYAML>=6.0)
+pyproject.toml                        # package metadata & Python >=3.9 declaration
 references/
   architecture_and_sop.md             # full architecture & stage-by-stage SOP
   schema_and_contracts.md             # JSONL schema, 7-key tag contract, audit statuses
@@ -55,15 +57,19 @@ scripts/
 ## Quick start
 
 ```powershell
+# 0. run the built-in self-tests shipped with this skill repo
+python scripts/test_skill_pipeline.py -v
+
 # 1. scaffold a book workspace
 python scripts/init_project.py --root <workspace> --book-name "<book>" \
     --copy-scripts --copy-taxonomy --copy-runbook
 
-# 2. write and validate your Stage-1 extractor
+# 2. write and validate your book-specific Stage-1 extractor and workspace tests
+#    (tests/test_extract_raw.py & tests/test_stage2_stage3.py are authored per book in <workspace>/tests/)
 python scripts/extract_raw.py
 python -m unittest tests/test_extract_raw.py tests/test_stage2_stage3.py -v
 
-# 3. plan balanced waves (~250 problems per wave)
+# 3. plan balanced waves (~250 problems per wave; pass --force to overwrite an existing staging/waves.json)
 python scripts/init_project.py --root <workspace> --plan-waves --wave-target-qs 250
 
 # 4. pilot two chapters, then roll out wave by wave
@@ -76,6 +82,7 @@ Manual per-chapter chain:
 python scripts/precheck_geometry_symbols.py --chapters 27
 python scripts/validate_enriched.py --chapters 27 --merge-shards
 python scripts/export_output.py --chapters 27
+# run book-specific workspace tests authored in Step 2 (or skill self-test: python scripts/test_skill_pipeline.py -v)
 python -m unittest tests/test_extract_raw.py tests/test_stage2_stage3.py -v
 ```
 
@@ -91,7 +98,7 @@ Full details: [`references/schema_and_contracts.md`](./references/schema_and_con
 
 ## Requirements
 
-Python 3.9+ (stdlib only for most scripts; `PyYAML` for taxonomy loading). The orchestrator targets an agent harness exposing a workflow runner with `flash` / `pro` model tiers, but the validation/export half of the pipeline is fully usable standalone.
+Python 3.9+ (stdlib only for most scripts; `PyYAML>=6.0` for taxonomy loading, declared in [`requirements.txt`](./requirements.txt) and [`pyproject.toml`](./pyproject.toml) — install via `pip install -r requirements.txt`). The orchestrator targets an agent harness exposing a workflow runner with `flash` / `pro` model tiers, but the validation/export half of the pipeline is fully usable standalone.
 
 ## Status
 

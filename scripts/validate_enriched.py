@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,8 +32,7 @@ from typing import Any
 
 import yaml
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+SCRIPT_VERSION = "1.1.0"
 
 
 def detect_default_root_dir() -> Path:
@@ -73,12 +74,15 @@ ALLOWED_VERIFIED_BY = {
     "symbol_set_check",
     "crop_check",
 }
-ID_RE = re.compile(r"^ch(\d{2})_(\d{3})$")
+ID_RE = re.compile(r"^ch(\d{2})_(\d{3})\Z")
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # Question purity checks
 DETAILS_RE = re.compile(r"</?(?:details|summary)\b", re.IGNORECASE)
 JIEXI_HEADING_RE = re.compile(r"#{1,6}\s*解析")
-ANSWER_LEAK_RE = re.compile(r"答案\s*[:：]")
+ANSWER_LEAK_RE = re.compile(
+    r"答案\s*[:：](?!\s*(?:(?:\\?_){2,}|[（(]\s*[）)]|【\s*】|□+)(?:\s|[。，,.;；？?!！]|$))"
+)
 EXAMPLE_PREFIX_RE = re.compile(r"^\s*例\s*\d+")
 IMG_MD_RE = re.compile(r"!\[[^\]]*\]\([^)]+\)")
 
@@ -167,22 +171,85 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def merge_chapter_shards(
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a unique temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def validate_source_image_path(
+    rel_path: str,
+    root_dir: Path,
+) -> tuple[Path | None, str | None]:
+    """
+    Validate that `rel_path` is a safe relative path whose resolved target stays
+    strictly inside `root_dir.resolve()` (blocking absolute/UNC/drive paths,
+    `..` traversal segments, and symlink escapes).
+    """
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return None, "source_image path must be a non-empty relative string"
+    if "\x00" in rel_path:
+        return None, f"source_image path contains null byte: {rel_path!r}"
+
+    stripped = rel_path.strip()
+    p = Path(rel_path)
+    if (
+        os.path.isabs(rel_path)
+        or os.path.isabs(stripped)
+        or p.is_absolute()
+        or bool(p.anchor)
+        or bool(p.drive)
+        or stripped.startswith(("/", "\\"))
+        or bool(WINDOWS_DRIVE_RE.match(stripped))
+    ):
+        return None, f"source_image must be a relative path within root_dir: {rel_path}"
+
+    if ".." in p.parts or any(
+        part.strip() == ".." for part in rel_path.replace("\\", "/").split("/")
+    ):
+        return None, f"source_image path must not contain '..': {rel_path}"
+
+    try:
+        root_resolved = root_dir.resolve()
+        img_resolved = (root_dir / p).resolve()
+    except (OSError, ValueError) as exc:
+        return None, f"source_image path cannot be resolved ({rel_path!r}): {exc}"
+
+    if not img_resolved.is_relative_to(root_resolved):
+        return None, f"source_image escapes root_dir: {rel_path}"
+    if img_resolved == root_resolved:
+        return None, f"source_image must point to a file inside root_dir: {rel_path}"
+
+    return img_resolved, None
+
+
+def load_merged_shards(
     chapter: int,
     staging_dir: Path,
-) -> Path:
+) -> tuple[list[dict[str, Any]], bool]:
     """
-    Merge `staging/enriched/shards/chXX_p*.jsonl` in `id` order into
-    `staging/enriched/chXX_enriched.jsonl` if shard files exist.
-    Rejects duplicate IDs across shards and validates 1-to-1 alignment with raw IDs.
-    """
-    enriched_dir = staging_dir / "enriched"
-    shards_dir = enriched_dir / "shards"
-    target_path = enriched_dir / f"ch{chapter:02d}_enriched.jsonl"
+    Read and merge `staging/enriched/shards/chXX_p*.jsonl` in memory in `id` order
+    without writing to disk. Rejects missing/non-str/duplicate IDs and validates
+    1-to-1 alignment with raw IDs if `staging/chXX_raw.jsonl` exists.
 
+    Returns `(merged_records, True)` if shard files exist, or `([], False)` otherwise.
+    """
+    shards_dir = staging_dir / "enriched" / "shards"
     shard_files = sorted(shards_dir.glob(f"ch{chapter:02d}_p*.jsonl"))
     if not shard_files:
-        return target_path
+        return [], False
 
     merged: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -205,32 +272,75 @@ def merge_chapter_shards(
 
     raw_path = staging_dir / f"ch{chapter:02d}_raw.jsonl"
     if raw_path.is_file():
-        raw_ids = [r["id"] for r in load_jsonl(raw_path)]
+        raw_ids = [r.get("id") for r in load_jsonl(raw_path)]
         _check_id_alignment(chapter, raw_ids, [r["id"] for r in merged])
 
     merged.sort(key=lambda r: r["id"])
-    enriched_dir.mkdir(parents=True, exist_ok=True)
-    with target_path.open("w", encoding="utf-8") as f:
-        for rec in merged:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return merged, True
 
+
+def merge_chapter_shards(
+    chapter: int,
+    staging_dir: Path,
+) -> Path:
+    """
+    Merge `staging/enriched/shards/chXX_p*.jsonl` in `id` order into
+    `staging/enriched/chXX_enriched.jsonl` if shard files exist.
+    Rejects duplicate IDs across shards and validates 1-to-1 alignment with raw IDs.
+    """
+    enriched_dir = staging_dir / "enriched"
+    target_path = enriched_dir / f"ch{chapter:02d}_enriched.jsonl"
+
+    merged, has_shards = load_merged_shards(chapter, staging_dir)
+    if not has_shards:
+        return target_path
+
+    jsonl_text = "".join(
+        json.dumps(rec, ensure_ascii=False) + "\n" for rec in merged
+    )
+    atomic_write_text(target_path, jsonl_text)
     return target_path
 
 
 def _check_id_alignment(
     chapter: int,
-    raw_ids: list[str],
-    enriched_ids: list[str],
+    raw_ids: list[Any],
+    enriched_ids: list[Any],
 ) -> list[str]:
     errors: list[str] = []
-    dup_enriched = [rid for rid, cnt in Counter(enriched_ids).items() if cnt > 1]
+
+    valid_raw_ids: list[str] = []
+    invalid_raw_count = 0
+    for rid in raw_ids:
+        if isinstance(rid, str) and rid:
+            valid_raw_ids.append(rid)
+        else:
+            invalid_raw_count += 1
+    if invalid_raw_count:
+        errors.append(
+            f"ch{chapter:02d}: {invalid_raw_count} raw record(s) have missing or non-string id"
+        )
+
+    valid_enriched_ids: list[str] = []
+    invalid_enriched_count = 0
+    for rid in enriched_ids:
+        if isinstance(rid, str) and rid:
+            valid_enriched_ids.append(rid)
+        else:
+            invalid_enriched_count += 1
+    if invalid_enriched_count:
+        errors.append(
+            f"ch{chapter:02d}: {invalid_enriched_count} enriched record(s) have missing or non-string id"
+        )
+
+    dup_enriched = [rid for rid, cnt in Counter(valid_enriched_ids).items() if cnt > 1]
     if dup_enriched:
         errors.append(
             f"ch{chapter:02d}: duplicate IDs in enriched records: {sorted(dup_enriched)}"
         )
 
-    raw_set = set(raw_ids)
-    enr_set = set(enriched_ids)
+    raw_set = set(valid_raw_ids)
+    enr_set = set(valid_enriched_ids)
     missing = sorted(raw_set - enr_set)
     extra = sorted(enr_set - raw_set)
     if missing:
@@ -251,6 +361,7 @@ def validate_record(
     chapter: int,
     spec: TaxonomySpec,
     root_dir: Path,
+    raw_rec: dict[str, Any] | None = None,
 ) -> list[str]:
     errs: list[str] = []
     rid = rec.get("id", "<unknown>")
@@ -261,11 +372,14 @@ def validate_record(
         return errs
 
     # Basic top-level field checks
-    if not isinstance(rec["id"], str) or not ID_RE.match(rec["id"]):
+    id_val = rec["id"]
+    if not isinstance(id_val, str):
         errs.append(f"{rid}: invalid id format")
     else:
-        m = ID_RE.match(rec["id"])
-        if m and int(m.group(1)) != chapter:
+        m = ID_RE.fullmatch(id_val)
+        if not m:
+            errs.append(f"{rid}: invalid id format")
+        elif int(m.group(1)) != chapter:
             errs.append(f"{rid}: id chapter prefix does not match ch{chapter:02d}")
 
     if type(rec["chapter"]) is not int or rec["chapter"] != chapter:
@@ -296,8 +410,10 @@ def validate_record(
     else:
         src_imgs_valid_list = True
         for rel_path in src_imgs:
-            img_path = root_dir / rel_path
-            if not img_path.is_file():
+            img_path, path_err = validate_source_image_path(rel_path, root_dir)
+            if path_err is not None or img_path is None:
+                errs.append(f"{rid}: {path_err}")
+            elif not img_path.is_file():
                 errs.append(f"{rid}: source_image missing on disk: {rel_path}")
             elif img_path.stat().st_size <= 0:
                 errs.append(f"{rid}: source_image is empty (0 bytes): {rel_path}")
@@ -402,18 +518,20 @@ def validate_record(
 
     # Audit validation
     audit = rec["audit"]
+    status: Any = None
     if not isinstance(audit, dict):
         errs.append(f"{rid}: audit must be an object")
     else:
         status = audit.get("status")
-        if status not in ALLOWED_AUDIT_STATUSES:
+        if not isinstance(status, str) or status not in ALLOWED_AUDIT_STATUSES:
             errs.append(
                 f"{rid}: audit.status must be one of {sorted(ALLOWED_AUDIT_STATUSES)}, got {status!r}"
             )
 
-        if type(audit.get("solvable")) is not bool:
+        solvable = audit.get("solvable")
+        if type(solvable) is not bool:
             errs.append(
-                f"{rid}: audit.solvable must be bool, got {audit.get('solvable')!r}"
+                f"{rid}: audit.solvable must be bool, got {solvable!r}"
             )
 
         verified_by = audit.get("verified_by")
@@ -430,8 +548,25 @@ def validate_record(
                     f"{rid}: audit.verified_by has invalid entries {sorted(invalid_vb)}"
                 )
 
-        if status == "auto_fixed":
-            if audit.get("ocr_fixed") is not True:
+        # Strict three-state audit linkage matrix (M1)
+        ocr_fixed = audit.get("ocr_fixed")
+        if status == "pass":
+            if type(solvable) is bool and solvable is not True:
+                errs.append(f"{rid}: pass requires audit.solvable === True")
+            if not (ocr_fixed is None or ocr_fixed is False):
+                errs.append(
+                    f"{rid}: pass requires audit.ocr_fixed to be None or False, got {ocr_fixed!r}"
+                )
+            if audit.get("original_question") is not None:
+                errs.append(f"{rid}: pass requires audit.original_question to be None")
+            if audit.get("fix_reason") is not None:
+                errs.append(f"{rid}: pass requires audit.fix_reason to be None")
+            if audit.get("flag_reason") is not None:
+                errs.append(f"{rid}: pass requires audit.flag_reason to be None")
+        elif status == "auto_fixed":
+            if type(solvable) is bool and solvable is not True:
+                errs.append(f"{rid}: auto_fixed requires audit.solvable === True")
+            if ocr_fixed is not True:
                 errs.append(f"{rid}: auto_fixed requires audit.ocr_fixed === True")
             orig_q = audit.get("original_question")
             if not isinstance(orig_q, str) or not orig_q.strip():
@@ -443,11 +578,64 @@ def validate_record(
             fix_reason = audit.get("fix_reason")
             if not isinstance(fix_reason, str) or not fix_reason.strip():
                 errs.append(f"{rid}: auto_fixed requires non-empty audit.fix_reason")
-
-        if status == "flagged":
+            if audit.get("flag_reason") is not None:
+                errs.append(f"{rid}: auto_fixed requires audit.flag_reason to be None")
+        elif status == "flagged":
+            if type(solvable) is bool and solvable is not False:
+                errs.append(f"{rid}: flagged requires audit.solvable === False")
+            if not (ocr_fixed is None or ocr_fixed is False):
+                errs.append(
+                    f"{rid}: flagged requires audit.ocr_fixed to be None or False, got {ocr_fixed!r}"
+                )
+            if audit.get("original_question") is not None:
+                errs.append(f"{rid}: flagged requires audit.original_question to be None")
+            if audit.get("fix_reason") is not None:
+                errs.append(f"{rid}: flagged requires audit.fix_reason to be None")
             flag_reason = audit.get("flag_reason")
             if not isinstance(flag_reason, str) or not flag_reason.strip():
                 errs.append(f"{rid}: flagged requires non-empty audit.flag_reason")
+
+    # Raw baseline reconciliation (H2)
+    if raw_rec is not None:
+        if "chapter" in raw_rec and rec["chapter"] != raw_rec["chapter"]:
+            errs.append(
+                f"{rid}: chapter {rec['chapter']!r} does not match raw chapter {raw_rec['chapter']!r}"
+            )
+        if "chapter_title" in raw_rec and rec["chapter_title"] != raw_rec["chapter_title"]:
+            errs.append(
+                f"{rid}: chapter_title {rec['chapter_title']!r} does not match raw chapter_title {raw_rec['chapter_title']!r}"
+            )
+        if (
+            "source_images" in raw_rec
+            and src_imgs_valid_list
+            and rec["source_images"] != raw_rec["source_images"]
+        ):
+            errs.append(
+                f"{rid}: source_images {rec['source_images']!r} does not match raw source_images {raw_rec['source_images']!r}"
+            )
+        if (
+            "book_solution_hint" in raw_rec
+            and "book_solution_hint" in rec
+            and rec["book_solution_hint"] != raw_rec["book_solution_hint"]
+        ):
+            errs.append(f"{rid}: book_solution_hint does not match raw book_solution_hint")
+        if (
+            "question" in raw_rec
+            and isinstance(raw_rec["question"], str)
+            and isinstance(q, str)
+            and isinstance(audit, dict)
+            and isinstance(status, str)
+        ):
+            if status in {"pass", "flagged"} and q != raw_rec["question"]:
+                errs.append(
+                    f"{rid}: question modified vs raw under status {status!r}"
+                )
+            elif status == "auto_fixed":
+                orig_q = audit.get("original_question")
+                if isinstance(orig_q, str) and orig_q.strip() and orig_q != raw_rec["question"]:
+                    errs.append(
+                        f"{rid}: auto_fixed original_question does not match raw question"
+                    )
 
     return errs
 
@@ -459,33 +647,72 @@ def validate_chapter(
     root_dir: Path,
     merge_shards: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    if not 1 <= chapter <= 99:
+        return [], [f"Invalid chapter number: {chapter} (expected 1..99)"]
+
+    enriched_path = staging_dir / "enriched" / f"ch{chapter:02d}_enriched.jsonl"
+    has_shards = False
+
     if merge_shards:
-        enriched_path = merge_chapter_shards(chapter, staging_dir)
+        records, has_shards = load_merged_shards(chapter, staging_dir)
+        if not has_shards:
+            if not enriched_path.is_file():
+                return [], [f"ch{chapter:02d}: missing enriched file {enriched_path}"]
+            records = load_jsonl(enriched_path)
     else:
-        enriched_path = staging_dir / "enriched" / f"ch{chapter:02d}_enriched.jsonl"
+        if not enriched_path.is_file():
+            return [], [f"ch{chapter:02d}: missing enriched file {enriched_path}"]
+        records = load_jsonl(enriched_path)
 
-    if not enriched_path.is_file():
-        return [], [f"ch{chapter:02d}: missing enriched file {enriched_path}"]
-
-    records = load_jsonl(enriched_path)
     errors: list[str] = []
 
     raw_path = staging_dir / f"ch{chapter:02d}_raw.jsonl"
+    raw_by_id: dict[str, dict[str, Any]] = {}
     if raw_path.is_file():
-        raw_ids = [r["id"] for r in load_jsonl(raw_path)]
-        enr_ids = [r.get("id", "") for r in records]
+        raw_records = load_jsonl(raw_path)
+        raw_ids = [r.get("id") for r in raw_records]
+        for r in raw_records:
+            rid = r.get("id")
+            if isinstance(rid, str) and rid:
+                raw_by_id[rid] = r
+        enr_ids = [r.get("id") for r in records]
         try:
             _check_id_alignment(chapter, raw_ids, enr_ids)
         except ValueError as exc:
             errors.append(str(exc))
     else:
-        enr_ids = [r.get("id", "") for r in records]
-        dups = [rid for rid, cnt in Counter(enr_ids).items() if cnt > 1]
+        valid_enr_ids: list[str] = []
+        invalid_enr_count = 0
+        for r in records:
+            rid = r.get("id")
+            if isinstance(rid, str) and rid:
+                valid_enr_ids.append(rid)
+            else:
+                invalid_enr_count += 1
+        if invalid_enr_count:
+            errors.append(
+                f"ch{chapter:02d}: {invalid_enr_count} enriched record(s) have missing or non-string id"
+            )
+        dups = [rid for rid, cnt in Counter(valid_enr_ids).items() if cnt > 1]
         if dups:
             errors.append(f"ch{chapter:02d}: duplicate IDs {sorted(dups)}")
 
-    for rec in records:
-        errors.extend(validate_record(rec, chapter, spec, root_dir))
+    for idx, rec in enumerate(records, start=1):
+        rec_id = rec.get("id") if isinstance(rec, dict) else None
+        raw_rec = raw_by_id.get(rec_id) if isinstance(rec_id, str) else None
+        try:
+            errors.extend(
+                validate_record(rec, chapter, spec, root_dir, raw_rec=raw_rec)
+            )
+        except Exception as exc:
+            label = rec_id if isinstance(rec_id, str) and rec_id else f"record #{idx}"
+            errors.append(f"{label}: unexpected validation error: {exc}")
+
+    if merge_shards and has_shards and not errors:
+        jsonl_text = "".join(
+            json.dumps(rec, ensure_ascii=False) + "\n" for rec in records
+        )
+        atomic_write_text(enriched_path, jsonl_text)
 
     return records, errors
 
@@ -529,7 +756,7 @@ def generate_reports(
                 f"> {rec['question']}",
                 "",
             ])
-    ocr_fixes_path.write_text("\n".join(lines_fix) + "\n", encoding="utf-8")
+    atomic_write_text(ocr_fixes_path, "\n".join(lines_fix) + "\n")
 
     # 2. chXX_audit_report.md
     status_counts = Counter(r["audit"]["status"] for r in records)
@@ -602,8 +829,17 @@ def generate_reports(
         for rec in fixes:
             lines_rep.append(f"- `{rec['id']}`: {rec['audit']['fix_reason']}")
 
-    audit_report_path.write_text("\n".join(lines_rep) + "\n", encoding="utf-8")
+    atomic_write_text(audit_report_path, "\n".join(lines_rep) + "\n")
     return ocr_fixes_path, audit_report_path
+
+
+def _cleanup_stale_reports(chapter: int, reports_dir: Path) -> None:
+    """Remove stale per-chapter report files when validation fails."""
+    for filename in (
+        f"ch{chapter:02d}_ocr_fixes.md",
+        f"ch{chapter:02d}_audit_report.md",
+    ):
+        (reports_dir / filename).unlink(missing_ok=True)
 
 
 def discover_enriched_chapters(staging_dir: Path, include_shards: bool = False) -> list[int]:
@@ -648,6 +884,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     args = parse_args(argv)
     root_dir: Path = args.root_dir or detect_default_root_dir()
     staging_dir: Path = args.staging_dir or (root_dir / "staging")
@@ -683,10 +922,12 @@ def main(argv: list[str] | None = None) -> int:
                 merge_shards=args.merge_shards,
             )
         except Exception as exc:
+            _cleanup_stale_reports(ch, reports_dir)
             all_errors.append(f"ch{ch:02d}: {exc}")
             continue
 
         if errors:
+            _cleanup_stale_reports(ch, reports_dir)
             all_errors.extend(errors)
             continue
 

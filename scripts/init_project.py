@@ -14,17 +14,18 @@ Pure Python stdlib.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+SCRIPT_VERSION = "1.1.0"
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 SKILL_SCRIPTS_DIR = SKILL_ROOT / "scripts"
@@ -52,13 +53,17 @@ RAW_FILE_RE = re.compile(r"^ch(\d+)_raw\.jsonl$")
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    with tmp_path.open("w", encoding="utf-8") as f:
-        f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, path)
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def ensure_directories(root_dir: Path) -> list[Path]:
@@ -88,11 +93,21 @@ def ensure_wave_state(root_dir: Path, book_name: str) -> tuple[Path, bool]:
     return state_path, True
 
 
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def copy_with_guard(src: Path, dst: Path, *, force: bool) -> str:
     if not src.is_file():
         raise FileNotFoundError(f"Missing skill asset: {src}")
     if dst.exists() and not force:
-        return "skipped"
+        if file_sha256(src) == file_sha256(dst):
+            return "up-to-date"
+        return "skipped (differs from skill; pass --force to upgrade)"
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
     return "copied"
@@ -125,10 +140,21 @@ def render_runbook(
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as f:
-        for line in f:
+        for lineno, line in enumerate(f, start=1):
             stripped = line.strip()
-            if stripped:
-                records.append(json.loads(stripped))
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON at {path}:{lineno}: {exc.msg}"
+                ) from exc
+            if not isinstance(rec, dict):
+                raise ValueError(
+                    f"Expected JSON object at {path}:{lineno}, got {type(rec).__name__}"
+                )
+            records.append(rec)
     return records
 
 
@@ -138,8 +164,15 @@ def plan_waves(
     book_name: str,
     target_weight: float = 250.0,
     exclude_chapters: list[int] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     staging_dir = root_dir / "staging"
+    waves_path = staging_dir / "waves.json"
+    if waves_path.exists() and not force:
+        raise FileExistsError(
+            f"{waves_path} already exists; pass force=True / --force to overwrite "
+            "(warning: may shift wave_N mapping against wave_state.json)."
+        )
     excluded = {int(c) for c in (exclude_chapters or [])}
 
     found_files: list[tuple[int, Path]] = []
@@ -265,7 +298,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing files when copying scripts, taxonomy, or runbook.",
+        help="Overwrite existing files when copying scripts, taxonomy, runbook, or planning waves.",
     )
     parser.add_argument(
         "--plan-waves",
@@ -289,6 +322,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args(argv)
     root_dir: Path = args.root.resolve()
     book_name: str = args.book_name or root_dir.name or "MathQuestionBank"
@@ -326,22 +361,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[RUNBOOK] PIPELINE_RUNBOOK.md: {status} -> {dst}")
 
     if args.plan_waves:
-        plan = plan_waves(
-            root_dir,
-            book_name=book_name,
-            target_weight=args.wave_target_qs,
-            exclude_chapters=args.exclude_chapters,
-        )
         waves_path = root_dir / "staging" / "waves.json"
-        print(
-            f"[WAVES] Planned {len(plan['waves'])} wave(s) -> {waves_path} "
-            f"(empty_chapters={plan['empty_chapters']}, excluded={plan['excluded_chapters']})"
-        )
-        for ws in plan["wave_summaries"]:
-            print(
-                f"  - Wave {ws['wave']}: chapters={ws['chapters']}, "
-                f"questions={ws['questions']}, images={ws['images']}, weight={ws['weight']}"
+        try:
+            plan = plan_waves(
+                root_dir,
+                book_name=book_name,
+                target_weight=args.wave_target_qs,
+                exclude_chapters=args.exclude_chapters,
+                force=args.force,
             )
+        except FileExistsError:
+            print(
+                "[WAVES] skipped: staging/waves.json already exists; pass --force to overwrite "
+                "(warning: may shift wave_N mapping against wave_state.json)."
+            )
+        else:
+            print(
+                f"[WAVES] Planned {len(plan['waves'])} wave(s) -> {waves_path} "
+                f"(empty_chapters={plan['empty_chapters']}, excluded={plan['excluded_chapters']})"
+            )
+            for ws in plan["wave_summaries"]:
+                print(
+                    f"  - Wave {ws['wave']}: chapters={ws['chapters']}, "
+                    f"questions={ws['questions']}, images={ws['images']}, weight={ws['weight']}"
+                )
 
     return 0
 
