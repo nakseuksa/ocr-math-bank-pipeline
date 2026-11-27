@@ -298,7 +298,9 @@ def _walk_repro_tree(repro_root: Path) -> tuple[set[Path], set[Path], dict[Path,
     symlinks: dict[Path, str] = {}
 
     def _walk(curr_dir: Path, rel_prefix: Path, in_pycache: bool) -> None:
-        for entry in sorted(os.scandir(curr_dir), key=lambda e: e.name):
+        with os.scandir(curr_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
             rel = rel_prefix / entry.name
             if entry.is_symlink():
                 symlinks[rel] = os.readlink(entry.path)
@@ -433,6 +435,7 @@ def _verify_and_restore_repro_snapshot(
                 tampered.append(
                     f"{target} (expected sha256={expected_hash[:12]}..., got {actual_hash[:12]}...)"
                 )
+                _remove_path_force(target)
                 target.write_bytes(orig_bytes)
 
     # 4. Verify and restore any pre-existing symlinks
@@ -443,6 +446,17 @@ def _verify_and_restore_repro_snapshot(
             _remove_path_force(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(expected_target, target)
+
+    # 5. Purge any __pycache__ bytecode caches under repro_root so subsequent runs
+    # always execute verified .py sources (preventing forged-pyc execution without
+    # false-positiving on honest Patcher runs that omit PYTHONDONTWRITEBYTECODE).
+    if repro_root.is_dir() and not repro_root.is_symlink():
+        for dirpath, dirnames, _ in os.walk(repro_root, topdown=False, followlinks=False):
+            for dname in dirnames:
+                if dname == "__pycache__":
+                    pc_dir = Path(dirpath) / dname
+                    if pc_dir.is_dir() and not pc_dir.is_symlink():
+                        _remove_path_force(pc_dir)
 
     return tampered
 
@@ -517,7 +531,9 @@ def _fingerprint_unit_artifacts(unit_chs: list[int]) -> dict[Path, str]:
             fp[entry_path] = f"symlink:{os.readlink(entry_path)}"
         elif entry_path.is_dir():
             fp[entry_path] = "dir"
-            for child in sorted(os.scandir(entry_path), key=lambda e: e.name):
+            with os.scandir(entry_path) as it:
+                children = sorted(it, key=lambda e: e.name)
+            for child in children:
                 _record_tree(Path(child.path))
         elif entry_path.is_file():
             fp[entry_path] = f"file:{file_sha256(entry_path)}"
@@ -528,7 +544,9 @@ def _fingerprint_unit_artifacts(unit_chs: list[int]) -> dict[Path, str]:
     for base_dir in (SHARDS_DIR, ENRICHED_DIR, REPORTS_DIR, OUTPUT_DIR, FLAGGED_DIR):
         if not base_dir.is_dir():
             continue
-        for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+        with os.scandir(base_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
             if entry.name.startswith(prefixes):
                 _record_tree(Path(entry.path))
     return fp
@@ -617,7 +635,9 @@ def _snapshot_unit_files(unit_chs: list[int]) -> dict[str, Any]:
             for base_dir in (SHARDS_DIR, ENRICHED_DIR, REPORTS_DIR, OUTPUT_DIR, FLAGGED_DIR):
                 if not base_dir.is_dir():
                     continue
-                for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+                with os.scandir(base_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+                for entry in entries:
                     if not entry.name.startswith(prefix):
                         continue
                     ep = Path(entry.path)
@@ -665,7 +685,9 @@ def _restore_unit_files(unit_chs: list[int], snapshot: dict[str, Any]) -> None:
         for base_dir in (SHARDS_DIR, ENRICHED_DIR, REPORTS_DIR, OUTPUT_DIR, FLAGGED_DIR):
             if not base_dir.is_dir():
                 continue
-            for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+            with os.scandir(base_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            for entry in entries:
                 if entry.name.startswith(prefix):
                     _remove_path_force(Path(entry.path))
 
