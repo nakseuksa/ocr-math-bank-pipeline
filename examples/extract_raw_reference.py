@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,23 @@ from typing import Any
 
 import yaml
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 LF text via unique sibling temp file, fsync, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    normalized = text.replace("\r\n", "\n")
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(normalized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def detect_default_root_dir() -> Path:
@@ -87,26 +104,40 @@ SOL_HEAD_RE = re.compile(r"^\s*(?:#{1,6}\s*)?解析\s*$")
 SOL_INLINE_RE = re.compile(r"^\s*(?:【解析】|解析\s*[:：])\s*(.*)$")
 SOL_SUBHEAD_RE = re.compile(r"^(?:[一二三四五六]年级的你|方法\s*\d+|解法\s*\d+)\s*[:：][^。？！?!]{1,40}$")
 
-QNUM_RE = re.compile(r"^\s*(?:#{1,6}\s*)?(\d+)\.\s*(.*)$")
+QNUM_RE = re.compile(r"^\s*(?:#{1,6}\s*)?(\d+)[.．](?!\d)\s*(.*)$")
 CAP_RE = re.compile(r"^\s*(?:#{1,6}\s*)?(第\s*\d+\s*题图)\s*$")
 CAP_NUM_RE = re.compile(r"第\s*(\d+)\s*题图")
-IMG_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+IMG_RE = re.compile(
+    r"!\[[^\]]*\]\((?:\s*<([^>]+)>\s*|((?:[^()\\]|\\.|\([^()]*\))+))\)"
+)
 SUBSECTION_TAG_RE = re.compile(r"^\s*#{1,6}\s*(?:基础部分|拓展部分)\s*$")
 PAGE_FROM_IMG_RE = re.compile(r"page_(\d+)_")
 
+
+def extract_img_paths(text: str) -> list[str]:
+    """Extract image paths from Markdown image syntax, supporting balanced parens and `<...>`."""
+    paths: list[str] = []
+    for m in IMG_RE.finditer(text):
+        raw_path = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
+        if raw_path:
+            paths.append(raw_path)
+    return paths
+
+
 # Competition source parenthetical matching
-COMP_STRICT_RE = re.compile(
-    r"^(?:"
-    r"(?:19\d{2}|20[0-2]\d)\s*(?:[年·.\s]|MO)|"
-    r"第\s*[一二三四五六七八九十百0-9]+\s*届|"
-    r"MO\s*\d{4}|"
-    r".*?(?:数学花园探秘|探秘|华罗庚金杯|华杯赛|华杯|希望杯|迎春杯|明心|优才杯|"
+COMP_BRAND_RE = re.compile(
+    r"(?:数学花园探秘|华罗庚金杯|华杯赛|华杯|希望杯|迎春杯|明心|优才杯|"
     r"顺天府学|高思杯|创新杯|走美|走进美妙的?数学花园|中环杯|亚太|资优生|时代杯|"
     r"巨人杯|陈省身杯|海峡两岸|世少赛|奥林匹克|我爱数学|我们爱数学|兴趣杯|"
     r"小学生数学报|奥数|IMC|AMC|SMO|MO\s*竞赛|竞赛年鉴|竞赛通鉴|数学文化节|"
-    r"小学数学竞赛|数学邀请赛|数学竞赛|入学测试题|网赛|初赛|复赛|决赛|"
-    r"第一试|第二试|一试|二试|[ABCD]\s*卷|九章算术)"
-    r")"
+    r"小学数学竞赛|数学邀请赛|九章算术)"
+)
+COMP_GENERIC_CITATION_RE = re.compile(
+    r"[\u4e00-\u9fa5A-Za-z0-9·“”\"\-\s]{0,20}"
+    r"(?:数学竞赛|小学数学竞赛|数学邀请赛|入学测试题|网赛|初赛|复赛|决赛|"
+    r"第一试|第二试|一试|二试|[ABCD]\s*卷)"
+    r"(?:[\s·\-]*(?:初赛|复赛|决赛|第一试|第二试|一试|二试|[ABCD]\s*卷|"
+    r"[一二三四五六]年级|[高低中]年级组?|第\s*\d+\s*题))*"
 )
 COMP_EXCLUDE_PREFIX_RE = re.compile(
     r"^(?:注\s*[:：]|假定|假设|单位\s*[:：]|提示\s*[:：]|即|如\s*[:：]?|例如|"
@@ -166,12 +197,14 @@ def load_and_stitch_chunks(
         rewritten_lines: list[str] = []
         for line in raw_lines:
             def _repl(m: re.Match[str]) -> str:
-                rel = m.group(1).strip()
+                rel = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
                 if rel.startswith("images/"):
                     full_rel = f"{chunk_name}/{rel}"
                 else:
                     full_rel = rel
                 all_referenced_images.add(full_rel)
+                if m.group(1) is not None:
+                    return f"![](<{full_rel}>)"
                 return f"![]({full_rel})"
 
             rewritten_lines.append(IMG_RE.sub(_repl, line))
@@ -245,7 +278,7 @@ def strip_details_blocks(lines: list[LineItem]) -> CleanStream:
     for item in lines:
         if not in_details and not DETAILS_OPEN_RE.search(item.text):
             clean.append(item)
-            imgs = IMG_RE.findall(item.text)
+            imgs = extract_img_paths(item.text)
             if imgs:
                 last_img_key = (item.chunk, item.line_no, imgs[-1])
                 lines_since_img = 0
@@ -267,7 +300,7 @@ def strip_details_blocks(lines: list[LineItem]) -> CleanStream:
                 before = remaining[: m_open.start()]
                 if before.strip():
                     kept_parts.append(before.strip())
-                    imgs = IMG_RE.findall(before)
+                    imgs = extract_img_paths(before)
                     if imgs:
                         last_img_key = (item.chunk, item.line_no, imgs[-1])
                         lines_since_img = 0
@@ -302,7 +335,7 @@ def strip_details_blocks(lines: list[LineItem]) -> CleanStream:
                 )
             )
             if not emitted_img:
-                imgs = IMG_RE.findall(joined)
+                imgs = extract_img_paths(joined)
                 if imgs:
                     last_img_key = (item.chunk, item.line_no, imgs[-1])
                     lines_since_img = 0
@@ -326,21 +359,30 @@ COMP_EXPLICIT_PREFIX_RE = re.compile(
     r"^(?:(?:19\d{2}|20[0-2]\d)\s*(?:[年·.\s]|MO)|第\s*[一二三四五六七八九十百0-9]+\s*届|MO\s*\d{4})"
 )
 COMP_MATH_CONDITION_RE = re.compile(
-    r"(?:每人|只能|必须|至少|至多|分别|一共|共有|共\s*(?:\d|[一二三四五六七八九十])|"
+    r"(?:只有|参加|进入|答对|答错|得分|\d+\s*题|\d+\s*人|"
+    r"每人|只能|必须|至少|至多|分别|一共|共有|共\s*(?:\d|[一二三四五六七八九十])|"
     r"不同|相同|均|每名|每个|不能|不得|可以|等于|大于|小于|且|或)"
 )
 
 
 def is_competition_paren(inner: str, open_bracket: str = "(") -> bool:
     inner = inner.strip()
+    if not inner:
+        return False
     if COMP_EXCLUDE_PREFIX_RE.search(inner):
         return False
     if open_bracket == "《" and inner == "九章算术":
         return False
-    if not COMP_EXPLICIT_PREFIX_RE.search(inner):
-        if inner.endswith("。") or COMP_MATH_CONDITION_RE.search(inner):
-            return False
-    return bool(COMP_STRICT_RE.search(inner))
+    if COMP_EXPLICIT_PREFIX_RE.search(inner):
+        return True
+    if inner.endswith("。"):
+        return False
+    cond_check_text = re.sub(r"第\s*\d+\s*题", "", inner)
+    if COMP_MATH_CONDITION_RE.search(cond_check_text):
+        return False
+    if COMP_BRAND_RE.search(inner):
+        return True
+    return bool(COMP_GENERIC_CITATION_RE.fullmatch(inner))
 
 
 def extract_trailing_balanced_bracket(s: str) -> tuple[int, str, str] | None:
@@ -449,7 +491,7 @@ def clean_question_and_collect_images(
     for idx, item in enumerate(items):
         s = item.text
         # Collect images on this line
-        line_imgs = IMG_RE.findall(s)
+        line_imgs = extract_img_paths(s)
         for img_path in line_imgs:
             if img_path not in images:
                 images.append(img_path)
@@ -484,7 +526,7 @@ def clean_question_and_collect_images(
                     s_no_img,
                 )
             elif strip_prefix_mode == "exercise":
-                s_no_img = re.sub(r"^\s*(?:#{1,6}\s*)?\d+\.\s*", "", s_no_img)
+                s_no_img = re.sub(r"^\s*(?:#{1,6}\s*)?\d+[.．](?!\d)\s*", "", s_no_img)
 
         text_lines.append(s_no_img)
 
@@ -512,14 +554,14 @@ def extract_solution_text_and_images(
     lines: list[str] = []
     for idx, item in enumerate(items):
         s = item.text
-        for img_path in IMG_RE.findall(s):
+        for img_path in extract_img_paths(s):
             if img_path not in sol_images:
                 sol_images.append(img_path)
         s_no_img = IMG_RE.sub("", s).strip()
         if CAP_RE.match(s_no_img):
             continue
         if idx == 0 and is_answer_item:
-            s_no_img = re.sub(r"^\s*(?:#{1,6}\s*)?\d+\.\s*", "", s_no_img)
+            s_no_img = re.sub(r"^\s*(?:#{1,6}\s*)?\d+[.．](?!\d)\s*", "", s_no_img)
         lines.append(s_no_img)
     text = "\n".join(lines)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
@@ -604,8 +646,8 @@ def parse_zhenti_block(
         last_img_idx: int | None = None
 
         def _is_bare_strip_pair(idx_a: int, idx_b: int) -> bool:
-            imgs_a = IMG_RE.findall(items[idx_a].text)
-            imgs_b = IMG_RE.findall(items[idx_b].text)
+            imgs_a = extract_img_paths(items[idx_a].text)
+            imgs_b = extract_img_paths(items[idx_b].text)
             if not imgs_a or not imgs_b:
                 return False
             has_det_a = any((items[idx_a].chunk, items[idx_a].line_no, im) in summaries_map for im in imgs_a)
@@ -844,7 +886,7 @@ def parse_reference_answers(block_items: list[LineItem]) -> dict[int, tuple[str,
                 and int(mn_r.group(1)) == raw_q
                 for x in raw_items
             )
-            raw_img_count = sum(len(IMG_RE.findall(x.text)) for x in raw_items)
+            raw_img_count = sum(len(extract_img_paths(x.text)) for x in raw_items)
             raw_txt = " ".join(x.text.strip() for x in raw_items)
             k_txt = " ".join(x.text.strip() for x in k_items)
             # Typo guard (e.g. 上_001_256:L7270 ch13_021 Q4 sole figure mislabeled `第 5 题图`)
@@ -1012,6 +1054,23 @@ class TaxonomyMapper:
             self.default_domain = "计算"
 
         self.domain_topics: dict[str, list[dict[str, Any]]] = tax.get("topics") or {}
+        if isinstance(self.domain_topics, dict):
+            for topics_list in self.domain_topics.values():
+                if not isinstance(topics_list, list):
+                    continue
+                for topic_entry in topics_list:
+                    if not isinstance(topic_entry, dict):
+                        continue
+                    t_name = topic_entry.get("name", "")
+                    chapters_val = topic_entry.get("chapters")
+                    if isinstance(chapters_val, list):
+                        for c in chapters_val:
+                            if isinstance(c, float):
+                                print(
+                                    f"[WARN] taxonomy.yaml topic {t_name!r} has float chapter entry {c!r}; "
+                                    f"quote section strings like '4.10' in YAML",
+                                    file=sys.stderr,
+                                )
         self.format_rules: list[tuple[str, list[re.Pattern[str]]]] = []
         # Order matters: check 计算题, 操作构造题, 判断说理题, 填空题, 解答题 first
         fmt_by_name = {
@@ -1119,19 +1178,40 @@ class TaxonomyMapper:
 
 
 def check_latex_balanced(text: str) -> bool:
-    """Check that $$ blocks are closed and remaining unescaped $ signs are paired."""
+    """Check that display ($$...$$) and inline ($...$) LaTeX delimiters are balanced."""
     if not text:
         return True
-    # Remove escaped \$
-    s = re.sub(r"\\\$", "", text)
-    # Count $$ occurrences
-    dd_count = len(re.findall(r"\$\$", s))
-    if dd_count % 2 != 0:
-        return False
-    # Strip $$ and check remaining $
-    s_no_dd = s.replace("$$", "")
-    single_count = s_no_dd.count("$")
-    return single_count % 2 == 0
+    in_inline = False
+    in_display = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            # Skip escaped char (handles \$, \\$, \\\$ accurately)
+            i += 2
+            continue
+        if ch == "$":
+            is_double = (i + 1 < n and text[i + 1] == "$")
+            if in_display:
+                if is_double:
+                    in_display = False
+                    i += 2
+                else:
+                    return False
+            elif in_inline:
+                in_inline = False
+                i += 1
+            else:
+                if is_double:
+                    in_display = True
+                    i += 2
+                else:
+                    in_inline = True
+                    i += 1
+            continue
+        i += 1
+    return not in_inline and not in_display
 
 
 def has_table_or_grid(question: str) -> bool:
@@ -1530,9 +1610,10 @@ def extract_all(
     for ch in range(1, 41):
         recs = chapter_records[ch]
         out_path = effective_staging / f"ch{ch:02d}_raw.jsonl"
-        with open(out_path, "w", encoding="utf-8") as f:
-            for rec in recs:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        jsonl_payload = "".join(
+            json.dumps(rec, ensure_ascii=False) + "\n" for rec in recs
+        )
+        atomic_write_text(out_path, jsonl_payload)
 
         ch_imgs = sum(len(r["source_images"]) for r in recs)
         ch_with_imgs = sum(1 for r in recs if r["source_images"])
@@ -1573,8 +1654,10 @@ def extract_all(
     eq_tb_index = build_equation_table_index(
         all_referenced_images, root_dir=effective_root, chunks=effective_chunks
     )
-    with open(effective_staging / "equation_table_index.json", "w", encoding="utf-8") as f:
-        json.dump(eq_tb_index, f, ensure_ascii=False, indent=2)
+    atomic_write_text(
+        effective_staging / "equation_table_index.json",
+        json.dumps(eq_tb_index, ensure_ascii=False, indent=2) + "\n",
+    )
 
     eq_tb_counts = {
         chunk: sum(len(v) for v in pages_dict.values())
@@ -1603,8 +1686,10 @@ def extract_all(
         "chapters": chapter_summary,
     }
 
-    with open(effective_staging / "extract_report.json", "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
+    atomic_write_text(
+        effective_staging / "extract_report.json",
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+    )
 
     print(f"Extraction complete: {total_questions} questions across 40 chapters.")
     print(f"Source images bound: {total_images} (across {questions_with_images} questions).")

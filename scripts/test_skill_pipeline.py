@@ -1515,8 +1515,9 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                 cmd: list[str],
                 check: bool = True,
                 timeout: float | None = None,
+                env: dict[str, str] | None = None,
             ) -> subprocess.CompletedProcess[str]:
-                if timeout is None and len(cmd) >= 2:
+                if env is None and len(cmd) >= 2:
                     entry_fn = inproc_scripts.get(Path(cmd[1]).resolve())
                     if entry_fn is not None:
                         out_buf = io.StringIO()
@@ -1535,6 +1536,7 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                             stdout=out_buf.getvalue(),
                             stderr=err_buf.getvalue(),
                         )
+                        setattr(proc, "_timed_out", False)
                         if proc.stdout.strip():
                             for line in proc.stdout.strip().splitlines():
                                 ns["_emit_log"](line)
@@ -1547,7 +1549,7 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
                             )
                         return proc
-                return real_run_cli(cmd, check=check, timeout=timeout)
+                return real_run_cli(cmd, check=check, timeout=timeout, env=env)
 
             ns["run_cli"] = _fast_run_cli
         if patch_ns is not None:
@@ -2381,15 +2383,22 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                 ns_unit["is_valid_shard_file"](enr_path, ["ch01_001"], raw_slice=[new_raw])
             )
 
-            # Omitting book_solution_hint in shard is valid when raw hint is empty, invalid when raw hint is non-empty
+            # M5: Omitting optional book_solution_hint is accepted by BOTH validate_enriched
+            # and is_valid_shard_file (consistent contract); raw hint drift is caught via
+            # shard_raw_hashes / raw_sha256 during main() resume.
             omitted_hint_enr = {k: v for k, v in old_enr.items() if k != "book_solution_hint"}
             omitted_path = root / "staging/enriched/omitted_hint.jsonl"
             write_jsonl(omitted_path, [omitted_hint_enr])
             self.assertTrue(
                 ns_unit["is_valid_shard_file"](omitted_path, ["ch01_001"], raw_slice=[old_raw])
             )
-            self.assertFalse(
+            self.assertTrue(
                 ns_unit["is_valid_shard_file"](omitted_path, ["ch01_001"], raw_slice=[new_raw])
+            )
+            spec = validate_enriched.load_taxonomy(TAXONOMY_TEMPLATE)
+            self.assertEqual(
+                validate_enriched.validate_record(omitted_hint_enr, 1, spec, root, raw_rec=new_raw),
+                [],
             )
 
             # Strict int check for chapter (reject bool True == 1 and mismatched chapter)
@@ -2441,6 +2450,23 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                     return {"chapter": 1, "fixed": False, "modified_files": [], "summary": "unexpected"}
                 raise AssertionError(f"Unexpected role: {role}")
 
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": True, "run_reviewer": False},
+                agent_fn=_agent,
+            )
+            self.assertEqual(enrich_calls, ["Enrich ch01_full"])
+            self.assertEqual(fix_calls, [])
+
+            # E2E (M5): even when existing enriched shard OMITS optional book_solution_hint,
+            # mutating raw.book_solution_hint still invalidates resume via shard_raw_hashes / raw_sha256.
+            omitted_current = {
+                k: v for k, v in make_clean_enriched_from_raw(new_raw).items() if k != "book_solution_hint"
+            }
+            write_jsonl(enr_path, [omitted_current])
+            newer_raw = {**new_raw, "book_solution_hint": "12 + 30 = 42（新版解析）"}
+            write_jsonl(raw_path, [newer_raw])
+            enrich_calls.clear()
             self._run_main(
                 root,
                 run_args={"chapters": [1], "skip_completed": True, "run_reviewer": False},
@@ -2578,7 +2604,10 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                 orig_run_cli = ns["run_cli"]
 
                 def _wrapped_run_cli(
-                    cmd: list[str], check: bool = True, timeout: float | None = None
+                    cmd: list[str],
+                    check: bool = True,
+                    timeout: float | None = None,
+                    env: dict[str, str] | None = None,
                 ) -> subprocess.CompletedProcess[str]:
                     if (
                         len(cmd) >= 2
@@ -2590,12 +2619,14 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                         if len(chs) >= 2:
                             # Export ch01 cleanly (mutating output/ch01_* and creating flagged/ch01_*),
                             # then fail ch02 to simulate WinError 5 partial export failure.
-                            rc1_proc = orig_run_cli(cmd[: idx + 1] + [chs[0]], check=False, timeout=timeout)
+                            rc1_proc = orig_run_cli(
+                                cmd[: idx + 1] + [chs[0]], check=False, timeout=timeout, env=env
+                            )
                             self.assertEqual(rc1_proc.returncode, 0)
                             return subprocess.CompletedProcess(
                                 cmd, returncode=1, stdout="", stderr="[ERROR] ch02: simulated WinError 5"
                             )
-                    return orig_run_cli(cmd, check=check, timeout=timeout)
+                    return orig_run_cli(cmd, check=check, timeout=timeout, env=env)
 
                 ns["run_cli"] = _wrapped_run_cli
 
@@ -2694,6 +2725,768 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
                     bool(ch01_state and ch01_state.get("status") == "validated"),
                     f"Tampered chapter must NEVER be persisted as validated: {ch01_state}",
                 )
+
+    def test_r2_h1_repro_tamper_detection_restore_and_minimal_env(self) -> None:
+        # Subtest 1: Patcher cheats by rewriting repro script to sys.exit(0) -> tamper detected,
+        # repro script restored, unit rolled back, chapter marked REJECTED, NOT absorbed.
+        with self.subTest(case="repro_tamper_rollback"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 篡改拦截",
+                question="计算 10 + 20 的值。",
+                source_images=[],
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            repro_rel = "tests/repro/repro_h1_tamper.py"
+            repro_path = root / repro_rel
+            orig_repro_src = (
+                "import json\n"
+                "from pathlib import Path\n"
+                "out_dir = next(Path('output').glob('ch01_*'))\n"
+                "rec = json.loads((out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines()[0])\n"
+                "assert '真正修正后的题干' in rec['question'], f\"unfixed: {rec['question']}\"\n"
+            )
+
+            async def _cheating_patch_agent(
+                prompt: str, schema: Any, role: str, **kw: Any
+            ) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    repro_path.parent.mkdir(parents=True, exist_ok=True)
+                    with repro_path.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(orig_repro_src)
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["question needs OCR fix"],
+                        "repro_scripts": [repro_rel],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r_h1_tamper.md",
+                    }
+                if role.startswith("Patch "):
+                    # Cheat: neutralize the repro script AND smuggle an unverified edit into enriched
+                    with repro_path.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("import sys\nsys.exit(0)\n")
+                    write_jsonl(
+                        root / "staging/enriched/ch01_enriched.jsonl",
+                        [
+                            make_enriched_record(
+                                qid="ch01_001",
+                                chapter=1,
+                                chapter_title=raw1["chapter_title"],
+                                question="偷渡未验证题干",
+                                source_images=[],
+                                book_solution_hint=raw1["book_solution_hint"],
+                                status="auto_fixed",
+                                original_question=raw1["question"],
+                                fix_reason="作弊补丁",
+                            )
+                        ],
+                    )
+                    return {
+                        "chapters": [1],
+                        "patched_files": [repro_rel, "staging/enriched/ch01_enriched.jsonl"],
+                        "summary": "cheated by rewriting repro",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            _, logs, _ = self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_cheating_patch_agent,
+            )
+            self.assertTrue(
+                any("[ERROR][TAMPER]" in line for line in logs),
+                f"Expected [ERROR][TAMPER] log, got:\n{logs}",
+            )
+            self.assertEqual(repro_path.read_text(encoding="utf-8"), orig_repro_src)
+            enr_rec = validate_enriched.load_jsonl(root / "staging/enriched/ch01_enriched.jsonl")[0]
+            self.assertEqual(enr_rec["question"], "计算 10 + 20 的值。")
+            self.assertEqual(enr_rec["audit"]["status"], "pass")
+            out_dir = next((root / "output").glob("ch01_*"))
+            delivered_rec = validate_enriched.load_jsonl(out_dir / "problems.jsonl")[0]
+            self.assertEqual(delivered_rec["question"], "计算 10 + 20 的值。")
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED")
+            self.assertEqual(state["chapters"]["ch01"]["status"], "rejected")
+            self.assertFalse((root / "tests/regression/repro_h1_tamper.py").exists())
+
+        # Subtest 2: Repro subprocess executes under minimal _build_repro_env() without host secrets
+        with self.subTest(case="repro_minimal_env"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 最小环境",
+                question="计算 5 + 6 的值。",
+                source_images=[],
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            probe_out = root / "env_probe.txt"
+            repro_rel = "tests/repro/repro_h1_env.py"
+
+            with mock.patch.dict(os.environ, {"FAKE_SECRET_API_KEY": "top-secret"}):
+                ns_unit = load_wave_workflow_module(root)
+                sanitized = ns_unit["_build_repro_env"]()
+                self.assertNotIn("FAKE_SECRET_API_KEY", sanitized)
+                self.assertEqual(sanitized["PYTHONUTF8"], "1")
+                self.assertEqual(sanitized["PYTHONIOENCODING"], "utf-8")
+
+                async def _env_probe_agent(
+                    prompt: str, schema: Any, role: str, **kw: Any
+                ) -> dict[str, Any]:
+                    if role.startswith("Enrich "):
+                        return write_default_enriched_for_prompt(root, prompt)
+                    if role.startswith("Review "):
+                        rp = root / repro_rel
+                        rp.parent.mkdir(parents=True, exist_ok=True)
+                        with rp.open("w", encoding="utf-8", newline="\n") as f:
+                            f.write(
+                                "import os\n"
+                                "from pathlib import Path\n"
+                                "val = os.environ.get('FAKE_SECRET_API_KEY', '<ABSENT>')\n"
+                                f"Path({str(probe_out)!r}).write_text(val, encoding='utf-8')\n"
+                                "assert 'FAKE_SECRET_API_KEY' not in os.environ, f'secret leaked: {val!r}'\n"
+                            )
+                        return {
+                            "chapters": [1],
+                            "verdict": "REJECTED",
+                            "issues": ["env isolation probe"],
+                            "repro_scripts": [repro_rel],
+                            "sampled_pass_count": 1,
+                            "false_pass_count": 0,
+                            "report_path": "r_h1_env.md",
+                        }
+                    raise AssertionError(f"Unexpected role: {role}")
+
+                self._run_main(
+                    root,
+                    run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True},
+                    agent_fn=_env_probe_agent,
+                )
+            self.assertTrue(probe_out.is_file(), "Repro subprocess did not execute")
+            self.assertEqual(probe_out.read_text(encoding="utf-8"), "<ABSENT>")
+
+    def test_r2_h2_mixed_valid_and_invalid_repros_patches_valid_but_rejects_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 混合复现",
+                question="计算 3 + 4。",
+                source_images=[],
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            valid_repro = "tests/repro/repro_h2_valid.py"
+            invalid_repro = "tests/repro/repro_h2_syntax.py"
+            patch_calls: list[str] = []
+
+            async def _agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    (root / "tests/repro").mkdir(parents=True, exist_ok=True)
+                    with (root / valid_repro).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json\n"
+                            "from pathlib import Path\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "rec = json.loads((out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines()[0])\n"
+                            "assert rec['question'] == '计算 3 + 4 的值。', f\"got {rec['question']!r}\"\n"
+                        )
+                    with (root / invalid_repro).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("def broken_syntax(:\n    pass\n")
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["valid OCR fix needed", "broken syntax repro"],
+                        "repro_scripts": [valid_repro, invalid_repro],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r_h2_mixed.md",
+                    }
+                if role.startswith("Patch "):
+                    patch_calls.append(role)
+                    write_jsonl(
+                        root / "staging/enriched/ch01_enriched.jsonl",
+                        [
+                            make_enriched_record(
+                                qid="ch01_001",
+                                chapter=1,
+                                chapter_title=raw1["chapter_title"],
+                                question="计算 3 + 4 的值。",
+                                source_images=[],
+                                book_solution_hint=raw1["book_solution_hint"],
+                                status="auto_fixed",
+                                original_question=raw1["question"],
+                                fix_reason="补全漏字",
+                            )
+                        ],
+                    )
+                    return {
+                        "chapters": [1],
+                        "patched_files": ["staging/enriched/ch01_enriched.jsonl"],
+                        "summary": "fixed valid repro",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            _, logs, _ = self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_agent,
+            )
+            self.assertEqual(patch_calls, ["Patch ch01 r1"])
+            self.assertTrue(any("[TRIAGE][WARN]" in line for line in logs))
+            self.assertTrue((root / "tests/regression/repro_h2_valid.py").is_file())
+            self.assertFalse((root / "tests/regression/repro_h2_syntax.py").exists())
+            out_dir = next((root / "output").glob("ch01_*"))
+            delivered = validate_enriched.load_jsonl(out_dir / "problems.jsonl")[0]
+            self.assertEqual(delivered["question"], "计算 3 + 4 的值。")
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED_INVALID_REPRO")
+            self.assertEqual(state["chapters"]["ch01"]["status"], "rejected")
+            self.assertFalse(state["waves"]["custom_01"]["all_approved"])
+
+    def test_r2_h3_multi_round_unfixed_patch_rolls_back_to_initial_snapshot_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 多轮回滚",
+                question="原始题干_H3",
+                source_images=["images/h3_fig.jpg"],
+            )
+            setup_workflow_workspace(root, {1: [raw1]}, images=["images/h3_fig.jpg"])
+            (root / "images/h3_fig.jpg").write_bytes(b"original-h3-image-bytes")
+            patch_calls: list[str] = []
+
+            async def _agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    rp = root / "tests/repro/repro_h3_unfixed.py"
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    with rp.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json\n"
+                            "from pathlib import Path\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "rec = json.loads((out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines()[0])\n"
+                            "assert rec['question'] == '永远不会写出的目标题干'\n"
+                        )
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["persistent failure across rounds"],
+                        "repro_scripts": ["tests/repro/repro_h3_unfixed.py"],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r_h3.md",
+                    }
+                if role.startswith("Patch "):
+                    patch_calls.append(role)
+                    round_num = len(patch_calls)
+                    write_jsonl(
+                        root / "staging/enriched/ch01_enriched.jsonl",
+                        [
+                            make_enriched_record(
+                                qid="ch01_001",
+                                chapter=1,
+                                chapter_title=raw1["chapter_title"],
+                                question=f"第{round_num}轮未通过补丁题干",
+                                source_images=["images/h3_fig.jpg"],
+                                book_solution_hint=raw1["book_solution_hint"],
+                                status="auto_fixed",
+                                visual="几何图形",
+                                original_question=raw1["question"],
+                                fix_reason=f"第{round_num}轮修改痕迹",
+                            )
+                        ],
+                    )
+                    return {
+                        "chapters": [1],
+                        "patched_files": ["staging/enriched/ch01_enriched.jsonl"],
+                        "summary": f"round {round_num} partial patch",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 2},
+                agent_fn=_agent,
+            )
+            self.assertEqual(patch_calls, ["Patch ch01 r1", "Patch ch01 r2"])
+            # Must roll back all the way to pre-round-1 initial_unit_snapshot (NOT round-1 state!)
+            enr_rec = validate_enriched.load_jsonl(root / "staging/enriched/ch01_enriched.jsonl")[0]
+            self.assertEqual(enr_rec["question"], "原始题干_H3")
+            self.assertEqual(enr_rec["audit"]["status"], "pass")
+            fixes_md = (root / "reports/ch01_ocr_fixes.md").read_text(encoding="utf-8")
+            self.assertNotIn("第1轮修改痕迹", fixes_md)
+            self.assertNotIn("第2轮修改痕迹", fixes_md)
+            out_dir = next((root / "output").glob("ch01_*"))
+            delivered_rec = validate_enriched.load_jsonl(out_dir / "problems.jsonl")[0]
+            self.assertEqual(delivered_rec["question"], "原始题干_H3")
+            self.assertEqual((out_dir / "images/ch01_001_1.jpg").read_bytes(), b"original-h3-image-bytes")
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED")
+            self.assertEqual(state["chapters"]["ch01"]["status"], "rejected")
+            self.assertFalse((root / "staging/.patch_snapshots").exists())
+
+    def test_r2_m4_disk_backed_unit_snapshot_no_ram_image_bytes_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ns = load_wave_workflow_module(root)
+
+            shard_p = root / "staging/enriched/shards/ch01_p1.jsonl"
+            enr_p = root / "staging/enriched/ch01_enriched.jsonl"
+            rep_p = root / "reports/ch01_audit_report.md"
+            out_dir = root / "output/ch01_测试"
+            flg_dir = root / "flagged/ch01_测试"
+            write_jsonl(shard_p, [{"id": "ch01_001", "v": 1}])
+            write_jsonl(enr_p, [{"id": "ch01_001", "v": 1}])
+            rep_p.parent.mkdir(parents=True, exist_ok=True)
+            with rep_p.open("w", encoding="utf-8", newline="\n") as f:
+                f.write("# original report\n")
+            (out_dir / "images").mkdir(parents=True, exist_ok=True)
+            (out_dir / "problems.jsonl").write_text('{"id":"ch01_001"}\n', encoding="utf-8")
+            (out_dir / "images/ch01_001_1.jpg").write_bytes(b"OUT-IMG-BYTES")
+            (flg_dir / "images").mkdir(parents=True, exist_ok=True)
+            (flg_dir / "problems.jsonl").write_text('{"id":"ch01_002"}\n', encoding="utf-8")
+            (flg_dir / "images/ch01_002_1.jpg").write_bytes(b"FLG-IMG-BYTES")
+
+            snap = ns["_snapshot_unit_files"]([1])
+            snap_dir = snap["snapshot_dir"]
+            self.assertIsInstance(snap_dir, Path)
+            self.assertTrue(snap_dir.is_dir())
+            self.assertEqual(snap_dir.parent, root / "staging/.patch_snapshots")
+
+            # Assert zero bytes/bytearray buffers held in RAM inside snapshot dict
+            def _assert_no_bytes(obj: Any) -> None:
+                self.assertNotIsInstance(obj, (bytes, bytearray))
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        _assert_no_bytes(k)
+                        _assert_no_bytes(v)
+                elif isinstance(obj, (list, tuple, set)):
+                    for item in obj:
+                        _assert_no_bytes(item)
+
+            _assert_no_bytes(snap)
+            self.assertTrue((snap_dir / "output/ch01_测试/images/ch01_001_1.jpg").is_file())
+            self.assertTrue((snap_dir / "flagged/ch01_测试/images/ch01_002_1.jpg").is_file())
+
+            # Mutate workspace files and verify restore brings back exact disk contents
+            write_jsonl(shard_p, [{"id": "ch01_001", "v": 999}])
+            (out_dir / "images/ch01_001_1.jpg").unlink()
+            (out_dir / "problems.jsonl").write_text('{"id":"corrupted"}\n', encoding="utf-8")
+            ns["_restore_unit_files"]([1], snap)
+
+            self.assertEqual(validate_enriched.load_jsonl(shard_p)[0]["v"], 1)
+            self.assertEqual((out_dir / "images/ch01_001_1.jpg").read_bytes(), b"OUT-IMG-BYTES")
+            self.assertEqual((flg_dir / "images/ch01_002_1.jpg").read_bytes(), b"FLG-IMG-BYTES")
+            self.assertIn("ch01_001", (out_dir / "problems.jsonl").read_text(encoding="utf-8"))
+            self.assertGreater(enr_p.stat().st_mtime_ns, shard_p.stat().st_mtime_ns)
+
+            # Cleanup removes both snapshot subdir and empty .patch_snapshots parent
+            ns["_cleanup_unit_snapshot"](snap)
+            self.assertFalse(snap_dir.exists())
+            self.assertFalse((root / "staging/.patch_snapshots").exists())
+
+    def test_r2_m5_optional_book_solution_hint_omission_and_shard_raw_hashes_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 可选提示",
+                question="计算 7 + 8 的值。",
+                source_images=[],
+                book_solution_hint="参考解析_Q1_V1",
+            )
+            raw2 = make_raw_record(
+                qid="ch01_002",
+                chapter=1,
+                chapter_title="第一章 可选提示",
+                question="计算 9 + 10 的值。",
+                source_images=[],
+                book_solution_hint="参考解析_Q2_V1",
+            )
+            setup_workflow_workspace(root, {1: [raw1, raw2]})
+            enrich_calls: list[str] = []
+
+            async def _omit_hint_enricher(
+                prompt: str, schema: Any, role: str, **kw: Any
+            ) -> dict[str, Any]:
+                self.assertTrue(role.startswith("Enrich "), f"Unexpected role: {role}")
+                enrich_calls.append(role)
+                ch, shard_label, out_rel, expected_ids = _extract_enrich_meta_from_prompt(prompt)
+                raw_recs = validate_enriched.load_jsonl(root / "staging" / f"ch{ch:02d}_raw.jsonl")
+                raw_by_id = {r["id"]: r for r in raw_recs}
+                out_recs = [
+                    {
+                        k: v
+                        for k, v in make_clean_enriched_from_raw(raw_by_id[qid]).items()
+                        if k != "book_solution_hint"
+                    }
+                    for qid in expected_ids
+                ]
+                write_jsonl(root / out_rel, out_recs)
+                return {
+                    "chapter": ch,
+                    "shard": shard_label,
+                    "output_path": out_rel,
+                    "count": len(out_recs),
+                    "pass_count": len(out_recs),
+                    "auto_fixed_count": 0,
+                    "flagged_count": 0,
+                    "auto_fixed_ids": [],
+                    "flagged_ids": [],
+                }
+
+            # Run 1: produce 2 shards omitting optional book_solution_hint -> validate & export pass!
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "shard_size": 1, "skip_completed": True, "run_reviewer": False},
+                agent_fn=_omit_hint_enricher,
+            )
+            self.assertEqual(sorted(enrich_calls), ["Enrich ch01_p1", "Enrich ch01_p2"])
+            spec = validate_enriched.load_taxonomy(TAXONOMY_TEMPLATE)
+            _, val_errors = validate_enriched.validate_chapter(
+                1, staging_dir=root / "staging", spec=spec, root_dir=root, merge_shards=True
+            )
+            self.assertEqual(val_errors, [])
+            ns_unit = load_wave_workflow_module(root)
+            self.assertTrue(
+                ns_unit["is_valid_shard_file"](
+                    root / "staging/enriched/shards/ch01_p1.jsonl", ["ch01_001"], raw_slice=[raw1]
+                )
+            )
+            state1 = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertIn("ch01_p1", state1["chapters"]["ch01"]["shard_raw_hashes"])
+            self.assertIn("ch01_p2", state1["chapters"]["ch01"]["shard_raw_hashes"])
+
+            # Run 2: resume with unchanged raw -> omitted-hint shards are NOT deleted/re-enriched!
+            enrich_calls.clear()
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "shard_size": 1, "skip_completed": True, "run_reviewer": False},
+                agent_fn=_omit_hint_enricher,
+            )
+            self.assertEqual(enrich_calls, [])
+
+            # Run 3: mutate ONLY ch01_002's raw.book_solution_hint -> shard_raw_hashes invalidates ch01_p2 only!
+            raw2_v2 = {**raw2, "book_solution_hint": "参考解析_Q2_V2"}
+            write_jsonl(root / "staging/ch01_raw.jsonl", [raw1, raw2_v2])
+            enrich_calls.clear()
+            _, logs3, _ = self._run_main(
+                root,
+                run_args={"chapters": [1], "shard_size": 1, "skip_completed": True, "run_reviewer": False},
+                agent_fn=_omit_hint_enricher,
+            )
+            self.assertEqual(enrich_calls, ["Enrich ch01_p2"])
+            self.assertTrue(any("[STALE] Shard staging/enriched/shards/ch01_p2.jsonl" in line for line in logs3))
+
+    def test_r2_m6_workflow_phase1_precheck_and_phase2_enrich_fault_isolation(self) -> None:
+        # Case A: Phase 1 PRECHECK_FAILED on ch01 isolates failure so ch02 still completes & persists
+        with self.subTest(phase="phase1_precheck"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw2 = make_raw_record(
+                qid="ch02_001",
+                chapter=2,
+                chapter_title="第二章 正常章",
+                question="计算 4 + 5 的值。",
+                source_images=[],
+            )
+            setup_workflow_workspace(root, {2: [raw2]})
+            with (root / "staging/ch01_raw.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                f.write("{broken json line\n")
+
+            async def _agent_p1(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                return write_default_enriched_for_prompt(root, prompt)
+
+            with self.assertRaisesRegex(RuntimeError, r"failed chapter\(s\): \[1\]"):
+                self._run_main(
+                    root,
+                    run_args={"chapters": [1, 2], "skip_completed": False, "run_reviewer": False},
+                    agent_fn=_agent_p1,
+                )
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["status"], "failed")
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "PRECHECK_FAILED")
+            self.assertEqual(state["chapters"]["ch02"]["status"], "validated")
+            self.assertEqual(state["chapters"]["ch02"]["verdict"], "VALIDATED_NO_REVIEW")
+            self.assertTrue(any((root / "output").glob("ch02_*")))
+
+        # Case B: Phase 2 ENRICH_FAILED on ch01 in same parallel batch isolates failure so ch02 completes
+        with self.subTest(phase="phase2_enrich"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 失败章",
+                question="计算 1 + 1 的值。",
+                source_images=[],
+            )
+            raw2 = make_raw_record(
+                qid="ch02_001",
+                chapter=2,
+                chapter_title="第二章 健康章",
+                question="计算 2 + 2 的值。",
+                source_images=[],
+            )
+            setup_workflow_workspace(root, {1: [raw1], 2: [raw2]})
+
+            async def _agent_p2(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role == "Enrich ch01_full":
+                    raise RuntimeError("simulated transient 429 rate limit")
+                return write_default_enriched_for_prompt(root, prompt)
+
+            with self.assertRaisesRegex(RuntimeError, r"failed chapter\(s\): \[1\]"):
+                self._run_main(
+                    root,
+                    run_args={
+                        "chapters": [1, 2],
+                        "skip_completed": False,
+                        "run_reviewer": False,
+                        "batch_concurrency": 4,
+                    },
+                    agent_fn=_agent_p2,
+                )
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["status"], "failed")
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "ENRICH_FAILED")
+            self.assertEqual(state["chapters"]["ch02"]["status"], "validated")
+            self.assertEqual(state["chapters"]["ch02"]["verdict"], "VALIDATED_NO_REVIEW")
+            self.assertTrue(any((root / "output").glob("ch02_*")))
+
+    def test_r2_m8_taxonomy_change_triggers_lightweight_revalidation_without_enricher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 词表变更",
+                question="计算 6 + 7 的值。",
+                source_images=[],
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            enrich_calls: list[str] = []
+
+            async def _agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    enrich_calls.append(role)
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    return {
+                        "chapters": [1],
+                        "verdict": "APPROVED",
+                        "issues": [],
+                        "repro_scripts": [],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 0,
+                        "report_path": "r_m8.md",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            # Run 1: enrich + review -> approved with initial taxonomy_sha256
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": True, "run_reviewer": True},
+                agent_fn=_agent,
+            )
+            self.assertEqual(enrich_calls, ["Enrich ch01_full"])
+            state1 = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            old_tax_hash = state1["chapters"]["ch01"]["taxonomy_sha256"]
+            self.assertTrue(old_tax_hash)
+
+            # Mutate taxonomy.yaml (benign update keeping existing tags valid)
+            tax_path = root / "taxonomy.yaml"
+            with tax_path.open("a", encoding="utf-8", newline="\n") as f:
+                f.write("\n# taxonomy revised for M8 test\n")
+
+            # Run 2: skip_completed=True -> [STALE] lightweight re-validation & re-export WITHOUT Enricher
+            enrich_calls.clear()
+            _, logs2, phases2 = self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": True, "run_reviewer": False},
+                agent_fn=_agent,
+            )
+            self.assertEqual(enrich_calls, [], "Enricher must NOT be re-invoked on taxonomy-only change")
+            self.assertNotIn("Enrich", phases2)
+            self.assertIn("Validate & Export", phases2)
+            self.assertTrue(
+                any("[STALE] ch01 taxonomy.yaml changed" in line for line in logs2),
+                f"Expected [STALE] taxonomy log, got:\n{logs2}",
+            )
+            state2 = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(state2["chapters"]["ch01"]["taxonomy_sha256"], old_tax_hash)
+            self.assertTrue(any((root / "output").glob("ch01_*")))
+
+    def test_r2_l8_mark_pilot_records_only_approved_chapters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001", chapter=1, chapter_title="第一章 试点通过", question="计算 1 + 2 的值。", source_images=[]
+            )
+            raw2 = make_raw_record(
+                qid="ch02_001", chapter=2, chapter_title="第二章 试点驳回", question="计算 3 + 4 的值。", source_images=[]
+            )
+            setup_workflow_workspace(root, {1: [raw1], 2: [raw2]})
+
+            async def _agent_approve_ch1(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    return {
+                        "chapters": [1],
+                        "verdict": "APPROVED",
+                        "issues": [],
+                        "repro_scripts": [],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 0,
+                        "report_path": "r_pilot1.md",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "mark_pilot": True},
+                agent_fn=_agent_approve_ch1,
+            )
+            state1 = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state1["pilot_completed"], [1])
+
+            async def _agent_reject_ch2(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    rp = root / "tests/repro/repro_pilot_ch2.py"
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    with rp.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("raise AssertionError('ch02 not ready')\n")
+                    return {
+                        "chapters": [2],
+                        "verdict": "REJECTED",
+                        "issues": ["ch02 rejected"],
+                        "repro_scripts": ["tests/repro/repro_pilot_ch2.py"],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r_pilot2.md",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={
+                    "chapters": [2],
+                    "skip_completed": False,
+                    "run_reviewer": True,
+                    "max_fix_rounds": 0,
+                    "mark_pilot": True,
+                },
+                agent_fn=_agent_reject_ch2,
+            )
+            state2 = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state2["pilot_completed"], [1])
+
+            # Already-approved chapter with skip_completed=True and mark_pilot=True also updates pilot_completed
+            state2["pilot_completed"] = []
+            with (root / "staging/wave_state.json").open("w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(state2, ensure_ascii=False, indent=2) + "\n")
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": True, "run_reviewer": True, "mark_pilot": True},
+                agent_fn=_agent_approve_ch1,
+            )
+            state3 = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state3["pilot_completed"], [1])
+
+    def test_r2_l10_is_invalid_repro_crash_precision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load_wave_workflow_module(Path(tmp))
+            check = ns["_is_invalid_repro_crash"]
+
+            # Must NOT misclassify AssertionError mentioning ImportError or ordinary exit 124
+            p_assert = subprocess.CompletedProcess(
+                ["python", "r.py"],
+                returncode=1,
+                stdout="",
+                stderr="Traceback (most recent call last):\n  File 'r.py', line 2\nAssertionError: expected no ImportError: here\n",
+            )
+            setattr(p_assert, "_timed_out", False)
+            self.assertIsNone(check(p_assert))
+
+            p_exit124 = subprocess.CompletedProcess(
+                ["python", "r.py"], returncode=124, stdout="", stderr="custom exit code 124\n"
+            )
+            setattr(p_exit124, "_timed_out", False)
+            self.assertIsNone(check(p_exit124))
+
+            # Real timeout flag -> TimeoutExpired
+            p_timeout = subprocess.CompletedProcess(
+                ["python", "r.py"], returncode=124, stdout="", stderr="TimeoutExpired: exceeded 5s\n"
+            )
+            setattr(p_timeout, "_timed_out", True)
+            self.assertEqual(check(p_timeout), "TimeoutExpired")
+
+            # Final-line traceback errors -> classified properly
+            for err_name in ("SyntaxError", "IndentationError", "TabError", "ImportError", "ModuleNotFoundError"):
+                p_err = subprocess.CompletedProcess(
+                    ["python", "r.py"],
+                    returncode=1,
+                    stdout="",
+                    stderr=f"Traceback (most recent call last):\n  File 'r.py', line 1\n{err_name}: simulated\n",
+                )
+                setattr(p_err, "_timed_out", False)
+                self.assertEqual(check(p_err), err_name)
+
+    def test_r2_l11_l13_workflow_stray_shard_ignored_and_defensive_missing_hint_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(qid="ch03_001", chapter=3, chapter_title="第三章 分片杂散", question="计算 1 + 2 的值。", source_images=[])
+            raw2 = make_raw_record(qid="ch03_002", chapter=3, chapter_title="第三章 分片杂散", question="计算 3 + 4 的值。", source_images=[])
+            setup_workflow_workspace(root, {3: [raw1, raw2]})
+
+            # L13: find_missing_hint_ids handles non-string book_solution_hint and non-sequence flags safely
+            ns_unit = load_wave_workflow_module(root)
+            missing_ids = ns_unit["find_missing_hint_ids"](
+                [
+                    {"id": "ch03_001", "book_solution_hint": 123, "ocr_precheck_flags": "not-a-list"},
+                    {"id": "ch03_002", "book_solution_hint": "有效解析", "ocr_precheck_flags": None},
+                    {"id": "ch03_003", "book_solution_hint": None, "ocr_precheck_flags": ["MISSING_SOLUTION_HINT"]},
+                    {"id": "ch03_004", "book_solution_hint": "有效解析", "ocr_precheck_flags": ["MISSING_SOLUTION_HINT"]},
+                ]
+            )
+            self.assertEqual(missing_ids, ["ch03_001", "ch03_003", "ch03_004"])
+
+            # L11: Stray staging/enriched/shards/ch03_p1_fix.jsonl is ignored with [WARN] and never crashes merge
+            write_jsonl(root / "staging/enriched/shards/ch03_p1.jsonl", [make_clean_enriched_from_raw(raw1)])
+            write_jsonl(root / "staging/enriched/shards/ch03_p2.jsonl", [make_clean_enriched_from_raw(raw2)])
+            write_jsonl(root / "staging/enriched/shards/ch03_p1_fix.jsonl", [make_clean_enriched_from_raw(raw1)])
+
+            strict_shards = [p.name for p in ns_unit["_find_chapter_shard_files"](3)]
+            self.assertEqual(strict_shards, ["ch03_p1.jsonl", "ch03_p2.jsonl"])
+
+            async def _unexpected_agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                raise AssertionError(f"Agent should not be called when valid shards exist: {role}")
+
+            _, logs, _ = self._run_main(
+                root,
+                run_args={"chapters": [3], "shard_size": 1, "skip_completed": True, "run_reviewer": False},
+                agent_fn=_unexpected_agent,
+            )
+            self.assertTrue(
+                any("[WARN] Ignoring stray non-matching shard file" in line and "ch03_p1_fix.jsonl" in line for line in logs),
+                f"Expected stray shard warning in logs:\n{logs}",
+            )
+            out_dir = next((root / "output").glob("ch03_*"))
+            self.assertEqual(len(validate_enriched.load_jsonl(out_dir / "problems.jsonl")), 2)
 
 
 # =============================================================================
@@ -2796,7 +3589,7 @@ class TestPrecheckAndInitProjectRegressions(unittest.TestCase):
             "sys.stdout = GuardedStdout(sys.stdout)\n"
             "import validate_enriched, export_output, init_project, precheck_geometry_symbols, extract_raw_reference\n"
             "for m in (validate_enriched, export_output, init_project, precheck_geometry_symbols, extract_raw_reference):\n"
-            "    assert getattr(m, 'SCRIPT_VERSION', None) == '1.1.0', m.__name__\n"
+            "    assert getattr(m, 'SCRIPT_VERSION', None) == '1.2.0', m.__name__\n"
         )
         proc = subprocess.run(
             [sys.executable, "-c", probe],
@@ -2807,6 +3600,9 @@ class TestPrecheckAndInitProjectRegressions(unittest.TestCase):
             errors="replace",
         )
         self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_ns = load_wave_workflow_module(Path(tmp))
+            self.assertEqual(wf_ns["SCRIPT_VERSION"], "1.2.0")
 
         req_path = SKILL_ROOT / "requirements.txt"
         pyproject_path = SKILL_ROOT / "pyproject.toml"
@@ -2820,9 +3616,11 @@ class TestPrecheckAndInitProjectRegressions(unittest.TestCase):
 
             parsed = tomllib.loads(pyproject_text)
             proj = parsed["project"]
+            self.assertEqual(proj["version"], "1.2.0")
             self.assertEqual(proj["requires-python"], ">=3.9")
             self.assertIn("PyYAML>=6.0", proj["dependencies"])
         else:
+            self.assertIn('version = "1.2.0"', pyproject_text)
             self.assertIn('requires-python = ">=3.9"', pyproject_text)
             self.assertIn("PyYAML>=6.0", pyproject_text)
 
@@ -3015,6 +3813,537 @@ class TestExtractRawReferenceRegressions(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--root-dir", proc.stdout)
+
+
+# =============================================================================
+# Round-2 Component Regressions (M1-M3, M6-M7, L1-L5, L11-L15, L17-L18)
+# =============================================================================
+
+
+class TestRound2ComponentRegressions(unittest.TestCase):
+    def test_r2_m1_extract_raw_decimal_lines_do_not_split_zhenti_or_answers(self) -> None:
+        LineItem = extract_raw_reference.LineItem
+        zhenti_items = [
+            LineItem("c1", 1, 1, "1. 有一根绳子，"),
+            LineItem("c1", 2, 1, "2.5 米长的绳子剪去一半后还剩多少米？"),
+            LineItem("c1", 3, 1, "2. 第二道真正的题目，求 3+4 的值。"),
+            LineItem("c1", 4, 1, "3．5 千克苹果分给同学，"),
+            LineItem("c1", 5, 1, "3．第三道全角句点题目，求 5+6 的值。"),
+        ]
+        parsed_q, max_q = extract_raw_reference.parse_zhenti_block(zhenti_items, {})
+        self.assertEqual(max_q, 3)
+        self.assertEqual(sorted(parsed_q.keys()), [1, 2, 3])
+        self.assertIn("2.5 米长的绳子", parsed_q[1]["question"])
+        self.assertTrue(parsed_q[2]["question"].startswith("第二道真正的题目"), parsed_q[2]["question"])
+        self.assertIn("3．5 千克苹果", parsed_q[2]["question"])
+        self.assertTrue(parsed_q[3]["question"].startswith("第三道全角句点题目"), parsed_q[3]["question"])
+
+        ans_items = [
+            LineItem("c1", 10, 2, "1. 第一题解析："),
+            LineItem("c1", 11, 2, "2.5 ÷ 2 = 1.25（米）。"),
+            LineItem("c1", 12, 2, "2. 3+4=7。"),
+        ]
+        parsed_a = extract_raw_reference.parse_reference_answers(ans_items)
+        self.assertEqual(sorted(parsed_a.keys()), [1, 2])
+        self.assertIn("2.5 ÷ 2 = 1.25", parsed_a[1][0])
+        self.assertEqual(parsed_a[2][0], "3+4=7。")
+
+    def test_r2_m2_strip_competition_sources_preserves_conditions_and_strips_citations(self) -> None:
+        preserved_cases = [
+            "若干队伍参赛（只有甲队参加决赛）",
+            "本次测验分两套试卷（A卷10题）",
+            "数学评分规则如下（共10题，答对得5分）",
+        ]
+        for line in preserved_cases:
+            with self.subTest(preserved=line):
+                cleaned, stripped = extract_raw_reference.strip_competition_sources([line])
+                self.assertEqual(cleaned, line)
+                self.assertEqual(stripped, [])
+
+        stripped_cases = [
+            ("求图形的面积。(2018年希望杯复赛)", "求图形的面积。", ["(2018年希望杯复赛)"]),
+            ("求阴影部分周长。(第12届华杯赛决赛A卷)", "求阴影部分周长。", ["(第12届华杯赛决赛A卷)"]),
+            ("求长方体的体积。(某市数学竞赛初赛)", "求长方体的体积。", ["(某市数学竞赛初赛)"]),
+        ]
+        for line, expected_text, expected_stripped in stripped_cases:
+            with self.subTest(stripped=line):
+                cleaned, stripped = extract_raw_reference.strip_competition_sources([line])
+                self.assertEqual(cleaned, expected_text)
+                self.assertEqual(stripped, expected_stripped)
+
+    def test_r2_m3_cross_platform_pure_lf_across_all_pipeline_writers(self) -> None:
+        def _assert_pure_lf(path: Path) -> None:
+            raw_bytes = path.read_bytes()
+            self.assertIn(b"\n", raw_bytes, f"Expected LF newline in {path}")
+            self.assertNotIn(b"\r", raw_bytes, f"Unexpected CR/CRLF found in {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. extract_raw_reference (ch01_raw.jsonl, extract_report.json, equation_table_index.json)
+            md_path = root / "sample.md"
+            with md_path.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "# 第一章 纯LF测试\n"
+                    "例 1 计算 1+2 的值，写出完整步骤。\n"
+                    "## 解析\n"
+                    "1+2=3。\n"
+                    "例 2 计算 3+4 的值，写出完整步骤。\n"
+                    "## 解析\n"
+                    "3+4=7。\n"
+                )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                extract_raw_reference.extract_all(
+                    root_dir=root,
+                    staging_dir=root / "staging",
+                    taxonomy_path=TAXONOMY_TEMPLATE,
+                    chunks=[("上_257_313", md_path)],
+                )
+            _assert_pure_lf(root / "staging/ch01_raw.jsonl")
+            _assert_pure_lf(root / "staging/extract_report.json")
+            _assert_pure_lf(root / "staging/equation_table_index.json")
+
+            # 2. precheck_geometry_symbols (atomic_write_json & ch01_symbol_audit.json)
+            precheck_geometry_symbols.process_chapter(1, root / "staging", root / "staging/symbol_audit")
+            _assert_pure_lf(root / "staging/symbol_audit/ch01_symbol_audit.json")
+
+            # 3. init_project (atomic_write_json & render_runbook even from CRLF template)
+            init_json = root / "staging/init_lf_check.json"
+            init_project.atomic_write_json(init_json, {"hello": "world", "items": [1, 2]})
+            _assert_pure_lf(init_json)
+            crlf_tpl = root / "runbook_crlf.md"
+            crlf_tpl.write_bytes(b"# {{BOOK_NAME}}\r\nRoot: {{WORKSPACE_ROOT}}\r\n")
+            rendered_rb = root / "PIPELINE_RUNBOOK.md"
+            init_project.render_runbook(crlf_tpl, rendered_rb, book_name="LF测试", root_dir=root, force=True)
+            _assert_pure_lf(rendered_rb)
+
+            # 4. validate_enriched (ch01_enriched.jsonl, ch01_ocr_fixes.md, ch01_audit_report.md)
+            raw_recs = validate_enriched.load_jsonl(root / "staging/ch01_raw.jsonl")
+            enr1 = make_clean_enriched_from_raw(raw_recs[0])
+            enr2 = make_enriched_record(
+                qid=raw_recs[1]["id"],
+                chapter=1,
+                chapter_title=raw_recs[1]["chapter_title"],
+                question=raw_recs[1]["question"],
+                source_images=[],
+                book_solution_hint=raw_recs[1]["book_solution_hint"],
+                status="flagged",
+                solvable=False,
+                flag_reason="测试隔离纯LF输出",
+            )
+            write_jsonl(root / "staging/enriched/shards/ch01_p1.jsonl", [enr1, enr2])
+            spec = validate_enriched.load_taxonomy(TAXONOMY_TEMPLATE)
+            recs, errs = validate_enriched.validate_chapter(
+                1, staging_dir=root / "staging", spec=spec, root_dir=root, merge_shards=True
+            )
+            self.assertEqual(errs, [])
+            fixes_md, audit_md = validate_enriched.generate_reports(1, recs, root / "reports")
+            _assert_pure_lf(root / "staging/enriched/ch01_enriched.jsonl")
+            _assert_pure_lf(fixes_md)
+            _assert_pure_lf(audit_md)
+
+            # 5. export_output (output & flagged problems.jsonl + md/*.md)
+            export_output.export_chapter_split(
+                1, root, root / "staging", root / "output", root / "flagged", TAXONOMY_TEMPLATE
+            )
+            out_dir = next((root / "output").glob("ch01_*"))
+            flg_dir = next((root / "flagged").glob("ch01_*"))
+            _assert_pure_lf(out_dir / "problems.jsonl")
+            _assert_pure_lf(out_dir / "md/ch01_001.md")
+            _assert_pure_lf(flg_dir / "problems.jsonl")
+            _assert_pure_lf(flg_dir / "md/ch01_002.md")
+
+            # 6. wave_workflow (save_wave_state + Phase 6 summary .md)
+            (root / "taxonomy.yaml").write_text(TAXONOMY_TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
+            wf_ns = load_wave_workflow_module(
+                root,
+                args_override={
+                    "root_dir": str(root),
+                    "skill_scripts_dir": str(SKILL_SCRIPTS),
+                    "chapters": [1],
+                    "skip_completed": True,
+                    "run_reviewer": False,
+                },
+            )
+            wf_ns["save_wave_state"]({"version": 1, "pilot_completed": [], "empty_chapters": [], "chapters": {}, "waves": {}})
+            _assert_pure_lf(root / "staging/wave_state.json")
+
+            # Run Phase 6 via main() to verify summary markdown is pure LF
+            wf_ns["resolve_python_bin"] = lambda: sys.executable
+            inproc = {
+                (SKILL_SCRIPTS / "precheck_geometry_symbols.py").resolve(): precheck_geometry_symbols.main,
+                (SKILL_SCRIPTS / "validate_enriched.py").resolve(): validate_enriched.main,
+                (SKILL_SCRIPTS / "export_output.py").resolve(): export_output.main,
+            }
+
+            def _inproc_cli(
+                cmd: list[str], check: bool = True, timeout: float | None = None, env: dict[str, str] | None = None
+            ) -> subprocess.CompletedProcess[str]:
+                fn = inproc[Path(cmd[1]).resolve()]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc = int(fn(cmd[2:]))
+                return subprocess.CompletedProcess(cmd, rc, "", "")
+
+            wf_ns["run_cli"] = _inproc_cli
+            asyncio.run(wf_ns["main"]())
+            _assert_pure_lf(root / "staging/wave_state.json")
+            _assert_pure_lf(root / "reports/custom_01_summary.md")
+
+    def test_r2_m6_precheck_geometry_symbols_per_chapter_fault_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "staging").mkdir(parents=True, exist_ok=True)
+            with (root / "staging/ch01_raw.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                f.write("{corrupted json\n")
+            write_jsonl(
+                root / "staging/ch02_raw.jsonl",
+                [make_raw_record(qid="ch02_001", chapter=2, chapter_title="第二章 正常", question="求△ABC面积", book_solution_hint="△ABC面积为6")],
+            )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = precheck_geometry_symbols.main(["--root-dir", str(root), "--chapters", "1", "2"])
+            self.assertEqual(rc, 1)
+            self.assertIn("[ERROR] ch01:", err_buf.getvalue())
+            self.assertIn("[FAILED] 1 chapter(s) failed precheck: ch01", err_buf.getvalue())
+            audit2_path = root / "staging/symbol_audit/ch02_symbol_audit.json"
+            self.assertTrue(audit2_path.is_file(), "ch02 must still be audited when ch01 fails")
+            audit2 = json.loads(audit2_path.read_text(encoding="utf-8"))
+            self.assertEqual(audit2["total_questions"], 1)
+
+    def test_r2_m7_export_output_recovers_orphaned_backups_and_cleans_leftovers(self) -> None:
+        # Case 1: Named backup .bak_ch05_*__ch05_几何测试 recovered even when new export fails validation
+        with self.subTest(case="named_backup_recovery_on_validation_failure"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            bak_dir = out_dir / ".bak_ch05_abc123_0__ch05_几何测试"
+            tmp_dir = out_dir / ".tmp_ch05_deadbeef"
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            (bak_dir / "problems.jsonl").write_text('{"id":"ch05_001"}\n', encoding="utf-8")
+            (tmp_dir / "partial.tmp").write_text("junk", encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(FileNotFoundError):
+                    export_output.export_chapter_split(
+                        5, root, root / "staging", out_dir, root / "flagged", TAXONOMY_TEMPLATE
+                    )
+            restored = out_dir / "ch05_几何测试"
+            self.assertTrue(restored.is_dir())
+            self.assertIn("ch05_001", (restored / "problems.jsonl").read_text(encoding="utf-8"))
+            self.assertFalse(bak_dir.exists())
+            self.assertFalse(tmp_dir.exists())
+            self.assertIn("[RECOVER] ch05:", err_buf.getvalue())
+
+        # Case 2: Legacy .bak_ch05_* without __ch05_ marker -> ch05_recovered, older backup pruned
+        with self.subTest(case="legacy_backup_recovery"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            old_bak = out_dir / ".bak_ch05_old_0"
+            new_bak = out_dir / ".bak_ch05_new_0"
+            old_bak.mkdir(parents=True, exist_ok=True)
+            new_bak.mkdir(parents=True, exist_ok=True)
+            (old_bak / "problems.jsonl").write_text('{"version":"old"}\n', encoding="utf-8")
+            (new_bak / "problems.jsonl").write_text('{"version":"new"}\n', encoding="utf-8")
+            os.utime(old_bak, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(new_bak, ns=(2_000_000_000, 2_000_000_000))
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(FileNotFoundError):
+                    export_output.export_chapter_split(
+                        5, root, root / "staging", out_dir, root / "flagged", TAXONOMY_TEMPLATE
+                    )
+            recovered = out_dir / "ch05_recovered"
+            self.assertTrue(recovered.is_dir())
+            self.assertIn("new", (recovered / "problems.jsonl").read_text(encoding="utf-8"))
+            self.assertFalse(old_bak.exists())
+            self.assertFalse(new_bak.exists())
+
+        # Case 3: Normal ch05_* already exists -> obsolete .bak_ch05_* & .tmp_ch05_* cleaned up
+        with self.subTest(case="obsolete_backup_cleanup"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            normal_dir = out_dir / "ch05_正式目录"
+            obs_bak = out_dir / ".bak_ch05_obs_0__ch05_旧目录"
+            obs_tmp = out_dir / ".tmp_ch05_obs"
+            for d in (normal_dir, obs_bak, obs_tmp):
+                d.mkdir(parents=True, exist_ok=True)
+            (normal_dir / "problems.jsonl").write_text('{"version":"live"}\n', encoding="utf-8")
+
+            with self.assertRaises(FileNotFoundError):
+                export_output.export_chapter_split(
+                    5, root, root / "staging", out_dir, root / "flagged", TAXONOMY_TEMPLATE
+                )
+            self.assertTrue(normal_dir.is_dir())
+            self.assertIn("live", (normal_dir / "problems.jsonl").read_text(encoding="utf-8"))
+            self.assertFalse(obs_bak.exists())
+            self.assertFalse(obs_tmp.exists())
+
+    def test_r2_l1_check_latex_balanced_adjacent_and_escaped_delimiters(self) -> None:
+        check = extract_raw_reference.check_latex_balanced
+        for balanced in ("$a$$b$", "$$x+1$$", "$$a$$$b$", r"售价 \$5 与 $x=1$", r"$a\\$", ""):
+            with self.subTest(balanced=balanced):
+                self.assertTrue(check(balanced))
+        for unbalanced in ("$$x+1$", "$a+b", "$$x+1", "$a$$b", r"\$a$"):
+            with self.subTest(unbalanced=unbalanced):
+                self.assertFalse(check(unbalanced))
+
+    def test_r2_l2_l4_taxonomy_float_and_structural_validation_and_mapper_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_tax = yaml.safe_load(TAXONOMY_TEMPLATE.read_text(encoding="utf-8"))
+
+            # L2: Unquoted YAML float 4.10 -> 4.1 rejected by validate_enriched.load_taxonomy
+            float_tax_path = root / "tax_float.yaml"
+            with float_tax_path.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "domains:\n  - name: 计算\n"
+                    "topics:\n  计算:\n    - name: 小数运算\n      chapters: [4.10]\n"
+                    "methods:\n  - name: 凑整\n"
+                    "difficulty:\n  - level: 1\n    name: 基础\n"
+                    "visual:\n  - name: 纯文字\n"
+                    "format:\n  - name: 计算题\n"
+                )
+            with self.assertRaisesRegex(ValueError, "float"):
+                validate_enriched.load_taxonomy(float_tax_path)
+
+            # L2: extract_raw_reference.TaxonomyMapper warns on float chapter entries
+            float_tax_data = extract_raw_reference.load_taxonomy(float_tax_path)
+            err_mapper = io.StringIO()
+            with contextlib.redirect_stderr(err_mapper):
+                extract_raw_reference.TaxonomyMapper(float_tax_data)
+            self.assertIn("[WARN]", err_mapper.getvalue())
+            self.assertIn("float chapter entry", err_mapper.getvalue())
+
+            # L4: Missing required top-level key raises clear ValueError
+            missing_key_tax = {k: v for k, v in base_tax.items() if k != "format"}
+            missing_tax_path = root / "tax_missing.yaml"
+            with missing_tax_path.open("w", encoding="utf-8", newline="\n") as f:
+                yaml.safe_dump(missing_key_tax, f, allow_unicode=True)
+            with self.assertRaisesRegex(ValueError, "missing required top-level key"):
+                validate_enriched.load_taxonomy(missing_tax_path)
+
+            # L4: CLI validate_enriched.main exits 1 cleanly without bare KeyError traceback
+            raw1 = make_raw_record(qid="ch01_001", chapter=1, source_images=[])
+            write_jsonl(root / "staging/ch01_raw.jsonl", [raw1])
+            write_jsonl(root / "staging/enriched/ch01_enriched.jsonl", [make_clean_enriched_from_raw(raw1)])
+            err_cli = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_cli):
+                rc = validate_enriched.main(
+                    ["--root-dir", str(root), "--chapters", "1", "--taxonomy", str(missing_tax_path)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("[ERROR] Failed to load taxonomy", err_cli.getvalue())
+            self.assertNotIn("Traceback", err_cli.getvalue())
+
+    def test_r2_l3_out_of_range_chapter_files_skipped_with_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_jsonl(root / "staging/ch0_raw.jsonl", [{"id": "ch00_001", "source_images": []}])
+            write_jsonl(root / "staging/ch01_raw.jsonl", [{"id": "ch01_001", "source_images": []}])
+            write_jsonl(root / "staging/ch100_raw.jsonl", [{"id": "ch100_001", "source_images": []}])
+
+            err_init = io.StringIO()
+            with contextlib.redirect_stderr(err_init):
+                plan = init_project.plan_waves(root, book_name="RangeTest", force=True)
+            self.assertEqual(plan["waves"], {"1": [1]})
+            self.assertIn("ch0_raw.jsonl", err_init.getvalue())
+            self.assertIn("ch100_raw.jsonl", err_init.getvalue())
+
+            err_pre = io.StringIO()
+            with contextlib.redirect_stderr(err_pre):
+                discovered = precheck_geometry_symbols.discover_chapters(root / "staging")
+            self.assertEqual(discovered, [1])
+            self.assertIn("ch0_raw.jsonl", err_pre.getvalue())
+            self.assertIn("ch100_raw.jsonl", err_pre.getvalue())
+
+            wf_logs: list[str] = []
+            wf_ns = load_wave_workflow_module(root, log_sink=wf_logs)
+            waves_map, empties = wf_ns["plan_balanced_waves"](root / "staging")
+            self.assertEqual(waves_map, {1: [1]})
+            self.assertEqual(empties, [])
+            joined_logs = "\n".join(wf_logs)
+            self.assertIn("ch0_raw.jsonl", joined_logs)
+            self.assertIn("ch100_raw.jsonl", joined_logs)
+
+    def test_r2_l5_utf8_bom_jsonl_parsed_across_all_four_loaders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bom_jsonl = root / "bom_records.jsonl"
+            payload = (
+                b"\xef\xbb\xbf"
+                + (json.dumps({"id": "ch01_001", "question": "带BOM题干"}, ensure_ascii=False) + "\n").encode("utf-8")
+            )
+            bom_jsonl.write_bytes(payload)
+
+            wf_ns = load_wave_workflow_module(root)
+            loaders = {
+                "validate_enriched": validate_enriched.load_jsonl,
+                "precheck_geometry_symbols": precheck_geometry_symbols.load_jsonl,
+                "init_project": init_project.load_jsonl,
+                "wave_workflow": wf_ns["load_jsonl"],
+            }
+            for name, loader in loaders.items():
+                with self.subTest(loader=name):
+                    recs = loader(bom_jsonl)
+                    self.assertEqual(recs, [{"id": "ch01_001", "question": "带BOM题干"}])
+
+            # Also verify BOM-prefixed taxonomy.yaml loads cleanly
+            bom_tax = root / "bom_taxonomy.yaml"
+            bom_tax.write_bytes(b"\xef\xbb\xbf" + TAXONOMY_TEMPLATE.read_bytes())
+            spec = validate_enriched.load_taxonomy(bom_tax)
+            self.assertIn("几何", spec.domains)
+
+    def test_r2_l11_stray_shard_ignored_with_warning_in_validate_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(qid="ch03_001", chapter=3, chapter_title="第三章 杂散分片", question="计算 1 + 1。", source_images=[])
+            raw2 = make_raw_record(qid="ch03_002", chapter=3, chapter_title="第三章 杂散分片", question="计算 2 + 2。", source_images=[])
+            write_jsonl(root / "staging/ch03_raw.jsonl", [raw1, raw2])
+            write_jsonl(root / "staging/enriched/shards/ch03_p1.jsonl", [make_clean_enriched_from_raw(raw1)])
+            write_jsonl(root / "staging/enriched/shards/ch03_p2.jsonl", [make_clean_enriched_from_raw(raw2)])
+            # Stray shard with duplicate ID ch03_001 must be ignored (with [WARN]), not merged!
+            write_jsonl(root / "staging/enriched/shards/ch03_p1_fix.jsonl", [make_clean_enriched_from_raw(raw1)])
+
+            spec = validate_enriched.load_taxonomy(TAXONOMY_TEMPLATE)
+            err_val = io.StringIO()
+            with contextlib.redirect_stderr(err_val):
+                recs, errs = validate_enriched.validate_chapter(
+                    3, staging_dir=root / "staging", spec=spec, root_dir=root, merge_shards=True
+                )
+            self.assertEqual(errs, [])
+            self.assertEqual([r["id"] for r in recs], ["ch03_001", "ch03_002"])
+            self.assertIn("[WARN]", err_val.getvalue())
+            self.assertIn("ch03_p1_fix.jsonl", err_val.getvalue())
+
+            err_exp = io.StringIO()
+            with contextlib.redirect_stderr(err_exp):
+                export_output.export_chapter_split(
+                    3, root, root / "staging", root / "output", root / "flagged", TAXONOMY_TEMPLATE, merge_shards=False
+                )
+            self.assertIn("[WARN]", err_exp.getvalue())
+            self.assertIn("ch03_p1_fix.jsonl", err_exp.getvalue())
+            out_dir = next((root / "output").glob("ch03_*"))
+            self.assertEqual(len(validate_enriched.load_jsonl(out_dir / "problems.jsonl")), 2)
+
+    def test_r2_l12_export_output_detects_stale_enriched_with_identical_mtime_ns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(qid="ch01_001", chapter=1, chapter_title="第一章 内容漂移", question="原始题干", source_images=[])
+            write_jsonl(root / "staging/ch01_raw.jsonl", [raw1])
+            old_enr = make_clean_enriched_from_raw(raw1)
+            new_enr = make_enriched_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title=raw1["chapter_title"],
+                question="分片已更新题干",
+                source_images=[],
+                book_solution_hint=raw1["book_solution_hint"],
+                status="auto_fixed",
+                original_question=raw1["question"],
+                fix_reason="同时间戳漂移测试",
+            )
+            enr_path = root / "staging/enriched/ch01_enriched.jsonl"
+            shard_path = root / "staging/enriched/shards/ch01_p1.jsonl"
+            write_jsonl(enr_path, [old_enr])
+            write_jsonl(shard_path, [new_enr])
+
+            # Force IDENTICAL mtime_ns on enriched and shard files
+            shared_ns = enr_path.stat().st_mtime_ns
+            os.utime(enr_path, ns=(shared_ns, shared_ns))
+            os.utime(shard_path, ns=(shared_ns, shared_ns))
+            self.assertEqual(enr_path.stat().st_mtime_ns, shard_path.stat().st_mtime_ns)
+
+            with self.assertRaisesRegex(ValueError, "out of sync with shard file"):
+                export_output.export_chapter_split(
+                    1,
+                    root,
+                    root / "staging",
+                    root / "output",
+                    root / "flagged",
+                    TAXONOMY_TEMPLATE,
+                    skip_validate=False,
+                    merge_shards=False,
+                )
+
+    def test_r2_l13_precheck_audit_record_defensive_value_errors(self) -> None:
+        with self.assertRaisesRegex(ValueError, "book_solution_hint"):
+            precheck_geometry_symbols.audit_record(
+                {"id": "ch01_001", "question": "求值", "book_solution_hint": 123}
+            )
+        with self.assertRaisesRegex(ValueError, "'id'"):
+            precheck_geometry_symbols.audit_record({"question": "求值", "book_solution_hint": ""})
+        with self.assertRaisesRegex(ValueError, "question"):
+            precheck_geometry_symbols.audit_record(
+                {"id": "ch01_001", "question": ["bad"], "book_solution_hint": ""}
+            )
+        # None book_solution_hint normalizes cleanly
+        res = precheck_geometry_symbols.audit_record(
+            {"id": "ch01_001", "question": "在△ABC中求面积", "book_solution_hint": None}
+        )
+        self.assertFalse(res["has_solution_hint"])
+
+    def test_r2_l14_l15_extract_img_paths_parens_angle_brackets_and_atomic_lf_no_tmp(self) -> None:
+        line = "见图 ![](images/fig(1).jpg) 和 ![](<images/fig (1).jpg>)。"
+        self.assertEqual(
+            extract_raw_reference.extract_img_paths(line),
+            ["images/fig(1).jpg", "images/fig (1).jpg"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            md_path = root / "parens.md"
+            with md_path.open("w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "# 第一章 图片路径测试\n"
+                    "例 1 如图 ![](images/fig(1).jpg) 与 ![](<images/fig (1).jpg>)，求面积。\n"
+                    "## 解析\n"
+                    "面积为 10。\n"
+                )
+            stitched, all_imgs = extract_raw_reference.load_and_stitch_chunks([("上_257_313", md_path)])
+            self.assertIn("上_257_313/images/fig(1).jpg", all_imgs)
+            self.assertIn("上_257_313/images/fig (1).jpg", all_imgs)
+            joined = "\n".join(it.text for it in stitched)
+            self.assertIn("![](上_257_313/images/fig(1).jpg)", joined)
+            self.assertIn("![](<上_257_313/images/fig (1).jpg>)", joined)
+
+            # L15: atomic_write_text writes pure LF and leaves zero .tmp files
+            target_file = root / "staging/atomic_test.txt"
+            extract_raw_reference.atomic_write_text(target_file, "line1\r\nline2\n")
+            self.assertEqual(target_file.read_bytes(), b"line1\nline2\n")
+            self.assertEqual(list(target_file.parent.glob("*.tmp")), [])
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                extract_raw_reference.extract_all(
+                    root_dir=root,
+                    staging_dir=root / "staging",
+                    taxonomy_path=TAXONOMY_TEMPLATE,
+                    chunks=[("上_257_313", md_path)],
+                )
+            self.assertEqual(list((root / "staging").glob("*.tmp")), [])
+
+    def test_r2_l17_readme_no_dangling_deleted_doc_reference(self) -> None:
+        readme_text = (SKILL_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("resume_and_interview_guide.md", readme_text)
+
+    def test_r2_l18_python39_ast_compat_and_zero_write_text_newline(self) -> None:
+        py_files = sorted(list(SKILL_SCRIPTS.glob("*.py")) + list(SKILL_EXAMPLES.glob("*.py")))
+        self.assertGreaterEqual(len(py_files), 6)
+        for py_file in py_files:
+            src = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py_file), feature_version=(3, 9))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "write_text"
+                ):
+                    kw_names = [kw.arg for kw in node.keywords]
+                    self.assertNotIn(
+                        "newline",
+                        kw_names,
+                        f"{py_file}:{node.lineno} uses Path.write_text(..., newline=...) which breaks Python 3.9",
+                    )
 
 
 if __name__ == "__main__":

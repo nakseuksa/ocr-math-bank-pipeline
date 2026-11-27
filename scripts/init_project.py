@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 SKILL_SCRIPTS_DIR = SKILL_ROOT / "scripts"
@@ -56,7 +56,7 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     try:
-        with tmp_path.open("w", encoding="utf-8") as f:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
@@ -131,15 +131,16 @@ def render_runbook(
         .replace("{{WORKSPACE_ROOT}}", str(root_dir.resolve()))
         .replace("{{SKILL_ROOT}}", str(SKILL_ROOT))
         .replace("{{SKILL_SCRIPTS_DIR}}", str(SKILL_SCRIPTS_DIR))
-    )
+    ).replace("\r\n", "\n")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(rendered, encoding="utf-8")
+    with dst.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(rendered)
     return "copied"
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8-sig") as f:
         for lineno, line in enumerate(f, start=1):
             stripped = line.strip()
             if not stripped:
@@ -177,10 +178,18 @@ def plan_waves(
 
     found_files: list[tuple[int, Path]] = []
     if staging_dir.is_dir():
-        for p in staging_dir.glob("ch*_raw.jsonl"):
+        for p in sorted(staging_dir.glob("ch*_raw.jsonl")):
             m = RAW_FILE_RE.match(p.name)
             if m:
-                found_files.append((int(m.group(1)), p))
+                ch_num = int(m.group(1))
+                if 1 <= ch_num <= 99:
+                    found_files.append((ch_num, p))
+                else:
+                    print(
+                        f"[WARN] Skipping out-of-range raw chapter file {p.name} "
+                        f"(chapter {ch_num}; expected 1..99)",
+                        file=sys.stderr,
+                    )
 
     if not found_files:
         raise FileNotFoundError(

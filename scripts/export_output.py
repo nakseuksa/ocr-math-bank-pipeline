@@ -31,7 +31,7 @@ from typing import Any
 
 import yaml
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
 
 # Allow importing sibling validate_enriched when invoked as script or module
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -41,7 +41,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 from validate_enriched import (  # noqa: E402
     detect_default_root_dir,
     discover_enriched_chapters,
+    find_chapter_shard_files,
     load_jsonl,
+    load_merged_shards,
     load_taxonomy,
     merge_chapter_shards,
     validate_chapter,
@@ -184,10 +186,12 @@ def _write_chapter_bundle(
             flagged=is_flagged,
             flag_reason=flag_reason,
         )
-        (md_dir / f"{qid}.md").write_text(md_content, encoding="utf-8")
+        with (md_dir / f"{qid}.md").open("w", encoding="utf-8", newline="\n") as f:
+            f.write(md_content)
 
     jsonl_text = ("\n".join(problems_lines) + "\n") if problems_lines else ""
-    (target_dir / "problems.jsonl").write_text(jsonl_text, encoding="utf-8")
+    with (target_dir / "problems.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+        f.write(jsonl_text)
 
 
 def _find_existing_chapter_dirs(base_dir: Path, chapter: int) -> list[Path]:
@@ -207,6 +211,81 @@ def _remove_stale_chapter_dirs(base_dir: Path, chapter: int) -> None:
         shutil.rmtree(entry)
 
 
+def _recover_interrupted_export(base_dir: Path, chapter: int) -> None:
+    """
+    Clean leftover `.tmp_chXX_*` dirs and recover/clean `.bak_chXX_*` dirs
+    left behind if a prior export was killed mid-Phase B.
+    """
+    if not base_dir.is_dir():
+        return
+
+    tmp_prefix = f".tmp_ch{chapter:02d}_"
+    bak_prefix = f".bak_ch{chapter:02d}_"
+
+    for entry in sorted(base_dir.iterdir()):
+        if entry.is_dir() and entry.name.startswith(tmp_prefix):
+            try:
+                shutil.rmtree(entry)
+            except OSError as exc:
+                print(
+                    f"[WARN] ch{chapter:02d}: failed to remove leftover temp dir {entry}: {exc}",
+                    file=sys.stderr,
+                )
+
+    bak_dirs = [
+        entry
+        for entry in base_dir.iterdir()
+        if entry.is_dir() and entry.name.startswith(bak_prefix)
+    ]
+    if not bak_dirs:
+        return
+
+    bak_dirs.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    existing_dirs = _find_existing_chapter_dirs(base_dir, chapter)
+    if existing_dirs:
+        for bak in bak_dirs:
+            try:
+                shutil.rmtree(bak)
+            except OSError as exc:
+                print(
+                    f"[WARN] ch{chapter:02d}: failed to remove obsolete backup dir {bak}: {exc}",
+                    file=sys.stderr,
+                )
+        return
+
+    newest_bak = bak_dirs[0]
+    marker = f"__ch{chapter:02d}_"
+    if marker in newest_bak.name:
+        existing_name = newest_bak.name.split("__", 1)[1]
+        if (
+            existing_name.startswith(f"ch{chapter:02d}_")
+            and "/" not in existing_name
+            and "\\" not in existing_name
+            and ".." not in Path(existing_name).parts
+        ):
+            target_name = existing_name
+        else:
+            target_name = f"ch{chapter:02d}_recovered"
+    else:
+        target_name = f"ch{chapter:02d}_recovered"
+
+    target = base_dir / target_name
+    os.replace(newest_bak, target)
+    print(
+        f"[RECOVER] ch{chapter:02d}: restored interrupted export backup {newest_bak.name} -> {target}",
+        file=sys.stderr,
+    )
+
+    for old_bak in bak_dirs[1:]:
+        try:
+            shutil.rmtree(old_bak)
+        except OSError as exc:
+            print(
+                f"[WARN] ch{chapter:02d}: failed to remove older backup dir {old_bak}: {exc}",
+                file=sys.stderr,
+            )
+
+
 def export_chapter_split(
     chapter: int,
     root_dir: Path,
@@ -220,13 +299,12 @@ def export_chapter_split(
     if type(chapter) is not int or not (1 <= chapter <= 99):
         raise ValueError(f"Invalid chapter number: {chapter!r} (expected int 1..99)")
 
+    _recover_interrupted_export(output_dir, chapter)
+    _recover_interrupted_export(flagged_dir, chapter)
+
     enriched_path = staging_dir / "enriched" / f"ch{chapter:02d}_enriched.jsonl"
     shards_dir = staging_dir / "enriched" / "shards"
-    shard_files = (
-        sorted(shards_dir.glob(f"ch{chapter:02d}_p*.jsonl"))
-        if shards_dir.is_dir()
-        else []
-    )
+    shard_files = find_chapter_shard_files(shards_dir, chapter)
 
     if not skip_validate:
         if not merge_shards and shard_files:
@@ -246,6 +324,21 @@ def export_chapter_split(
                 raise ValueError(
                     f"ch{chapter:02d}: shard file(s) {newer_shards} are newer than "
                     f"{enriched_path.name}; run validate_enriched.py --chapters {chapter} "
+                    f"--merge-shards first or pass --merge-shards"
+                )
+            try:
+                shard_records, _ = load_merged_shards(chapter, staging_dir)
+            except Exception as exc:
+                raise ValueError(
+                    f"ch{chapter:02d}: merged file {enriched_path.name} is out of sync with "
+                    f"shard file(s): {exc}; run validate_enriched.py --chapters {chapter} "
+                    f"--merge-shards first or pass --merge-shards"
+                ) from exc
+            enriched_records = load_jsonl(enriched_path)
+            if shard_records != enriched_records:
+                raise ValueError(
+                    f"ch{chapter:02d}: merged file {enriched_path.name} is out of sync with "
+                    f"shard file(s); run validate_enriched.py --chapters {chapter} "
                     f"--merge-shards first or pass --merge-shards"
                 )
 
@@ -316,7 +409,9 @@ def export_chapter_split(
         bak_idx = 0
         for base_dir in (output_dir, flagged_dir):
             for existing in _find_existing_chapter_dirs(base_dir, chapter):
-                bak_path = base_dir / f".bak_ch{chapter:02d}_{token}_{bak_idx}"
+                bak_path = (
+                    base_dir / f".bak_ch{chapter:02d}_{token}_{bak_idx}__{existing.name}"
+                )
                 bak_idx += 1
                 os.replace(existing, bak_path)
                 backups.append((existing, bak_path))

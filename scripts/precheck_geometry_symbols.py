@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
 
 
 def detect_default_root_dir() -> Path:
@@ -124,8 +124,29 @@ def find_near_miss_combos(
 
 def audit_record(rec: dict[str, Any]) -> dict[str, Any]:
     """Compare question vs book_solution_hint symbols for a single raw record."""
-    question = rec.get("question", "") or ""
-    hint = rec.get("book_solution_hint", "") or ""
+    if not isinstance(rec, dict):
+        raise ValueError(f"Expected dict record, got {type(rec).__name__}")
+
+    rid = rec.get("id")
+    if not isinstance(rid, str) or not rid.strip():
+        raise ValueError("Raw record missing non-empty string 'id'")
+
+    question = rec.get("question")
+    if question is None:
+        question = ""
+    elif not isinstance(question, str):
+        raise ValueError(
+            f"{rid}: field 'question' must be string, got {type(question).__name__}"
+        )
+
+    hint = rec.get("book_solution_hint")
+    if hint is None:
+        hint = ""
+    elif not isinstance(hint, str):
+        raise ValueError(
+            f"{rid}: field 'book_solution_hint' must be string, got {type(hint).__name__}"
+        )
+
     has_hint = bool(hint.strip())
 
     q_sym = extract_symbols(question)
@@ -182,7 +203,7 @@ def audit_record(rec: dict[str, Any]) -> dict[str, Any]:
         })
 
     return {
-        "id": rec["id"],
+        "id": rid,
         "has_solution_hint": has_hint,
         "question_symbols": q_sym,
         "solution_symbols": s_sym,
@@ -204,23 +225,29 @@ def audit_record(rec: dict[str, Any]) -> dict[str, Any]:
 
 
 def discover_chapters(staging_dir: Path) -> list[int]:
-    """Scan `staging/ch*_raw.jsonl` to discover all available chapter numbers."""
+    """Scan `staging/ch*_raw.jsonl` to discover all available chapter numbers (1..99)."""
     if not staging_dir.is_dir():
         return []
     chapters: list[int] = []
-    for p in staging_dir.glob("ch*_raw.jsonl"):
+    for p in sorted(staging_dir.glob("ch*_raw.jsonl")):
         m = RAW_FILE_RE.match(p.name)
         if m:
             ch = int(m.group(1))
-            if ch >= 1:
+            if 1 <= ch <= 99:
                 chapters.append(ch)
+            else:
+                print(
+                    f"[WARN] Skipping out-of-range raw chapter file {p.name} "
+                    f"(chapter {ch}; expected 1..99)",
+                    file=sys.stderr,
+                )
     return sorted(set(chapters))
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read a UTF-8 JSONL file, reporting path:lineno on invalid JSON or non-object rows."""
+    """Read a UTF-8 (or UTF-8-BOM) JSONL file, reporting path:lineno on invalid JSON or non-object rows."""
     records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8-sig") as f:
         for lineno, line in enumerate(f, start=1):
             stripped = line.strip()
             if not stripped:
@@ -240,12 +267,12 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write JSON via unique sibling temp file, fsync, and os.replace."""
+    """Atomically write UTF-8 LF JSON via unique sibling temp file, fsync, and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     try:
-        with tmp_path.open("w", encoding="utf-8") as f:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
@@ -334,15 +361,31 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[WARN] No ch*_raw.jsonl chapters found in {staging_dir}", file=sys.stderr)
         return 1
 
+    failed: list[tuple[int, str]] = []
     for ch in chapters:
-        if ch < 1:
-            print(f"[ERROR] Invalid chapter number: {ch} (expected >= 1)", file=sys.stderr)
-            return 1
-        summary = process_chapter(ch, staging_dir, output_dir)
+        if not (1 <= ch <= 99):
+            msg = f"Invalid chapter number: {ch} (expected 1..99)"
+            print(f"[ERROR] ch{ch:02d}: {msg}", file=sys.stderr)
+            failed.append((ch, msg))
+            continue
+        try:
+            summary = process_chapter(ch, staging_dir, output_dir)
+        except Exception as exc:
+            print(f"[ERROR] ch{ch:02d}: {exc}", file=sys.stderr)
+            failed.append((ch, str(exc)))
+            continue
         print(
             f"ch{ch:02d}: audited {summary['total_questions']} questions, "
             f"suspect={summary['suspect_count']} -> {output_dir / f'ch{ch:02d}_symbol_audit.json'}"
         )
+
+    if failed:
+        print(
+            f"[FAILED] {len(failed)} chapter(s) failed precheck: "
+            + ", ".join(f"ch{ch:02d}" for ch, _ in failed),
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

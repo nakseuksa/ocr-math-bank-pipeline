@@ -32,7 +32,7 @@ from typing import Any
 
 import yaml
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
 
 
 def detect_default_root_dir() -> Path:
@@ -75,6 +75,7 @@ ALLOWED_VERIFIED_BY = {
     "crop_check",
 }
 ID_RE = re.compile(r"^ch(\d{2})_(\d{3})\Z")
+SHARD_FILE_RE = re.compile(r"^ch(\d{2})_p(\d+)\.jsonl\Z")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # Question purity checks
@@ -117,15 +118,91 @@ def _collect_item_names(node: Any, out: set[str]) -> None:
                 _collect_item_names(val, out)
 
 
+def _validate_topic_chapters(node: Any, dom: Any) -> None:
+    """Reject YAML float values in topic `chapters` lists (e.g. unquoted 4.10 -> 4.1)."""
+    if isinstance(node, list):
+        for item in node:
+            _validate_topic_chapters(item, dom)
+    elif isinstance(node, dict):
+        if "chapters" in node:
+            chapters_val = node["chapters"]
+            if isinstance(chapters_val, float):
+                raise ValueError(
+                    f"Invalid float {chapters_val!r} in taxonomy.yaml topics[{dom!r}] chapters: "
+                    f"quote section strings like '4.10' so YAML does not parse them as floats"
+                )
+            if isinstance(chapters_val, list):
+                for c in chapters_val:
+                    if isinstance(c, float):
+                        raise ValueError(
+                            f"Invalid float {c!r} in taxonomy.yaml topics[{dom!r}] chapters: "
+                            f"quote section strings like '4.10' so YAML does not parse them as floats"
+                        )
+        for key, val in node.items():
+            if key != "chapters" and isinstance(val, (list, dict)):
+                _validate_topic_chapters(val, dom)
+
+
+def _extract_named_set(items: list[Any], key_name: str, path: Path) -> set[str]:
+    out: set[str] = set()
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(
+                    f"Invalid taxonomy YAML in {path}: {key_name}[{idx}] missing non-empty string 'name'"
+                )
+            out.add(name)
+        elif isinstance(item, str) and item.strip():
+            out.add(item)
+        else:
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: {key_name}[{idx}] must be string or mapping with 'name'"
+            )
+    return out
+
+
 def load_taxonomy(taxonomy_path: Path | None = None) -> TaxonomySpec:
     path = taxonomy_path or (detect_default_root_dir() / "taxonomy.yaml")
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8-sig") as f:
         data = yaml.safe_load(f)
 
-    domains = {d["name"] if isinstance(d, dict) else str(d) for d in data["domains"]}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: expected mapping")
+
+    required_keys = ("domains", "topics", "methods", "difficulty", "visual", "format")
+    missing_keys = [k for k in required_keys if k not in data]
+    if missing_keys:
+        raise ValueError(
+            f"Invalid taxonomy YAML in {path}: missing required top-level key(s): {missing_keys}"
+        )
+
+    if not isinstance(data["domains"], list):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: 'domains' must be a list")
+    if not isinstance(data["topics"], dict):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: 'topics' must be a mapping")
+    if not isinstance(data["methods"], (list, dict)):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: 'methods' must be a list or mapping")
+    if not isinstance(data["difficulty"], list):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: 'difficulty' must be a list")
+    if not isinstance(data["visual"], list):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: 'visual' must be a list")
+    if not isinstance(data["format"], list):
+        raise ValueError(f"Invalid taxonomy YAML in {path}: 'format' must be a list")
+
+    domains = _extract_named_set(data["domains"], "domains", path)
     topics_by_domain: dict[str, set[str]] = {}
     all_topics: set[str] = set()
     for dom, items in data["topics"].items():
+        if not isinstance(dom, str) or not dom.strip():
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: topics keys must be non-empty strings, got {dom!r}"
+            )
+        if not isinstance(items, (list, dict)):
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: topics[{dom!r}] must be a list or mapping"
+            )
+        _validate_topic_chapters(items, dom)
         names: set[str] = set()
         _collect_item_names(items, names)
         topics_by_domain[dom] = names
@@ -134,10 +211,34 @@ def load_taxonomy(taxonomy_path: Path | None = None) -> TaxonomySpec:
     all_methods: set[str] = set()
     _collect_item_names(data["methods"], all_methods)
 
-    difficulty_levels = {int(d["level"]) for d in data["difficulty"]}
-    difficulty_names = {d["name"] for d in data["difficulty"]}
-    visuals = {v["name"] if isinstance(v, dict) else str(v) for v in data["visual"]}
-    formats = {fmt["name"] if isinstance(fmt, dict) else str(fmt) for fmt in data["format"]}
+    difficulty_levels: set[int] = set()
+    difficulty_names: set[str] = set()
+    for idx, item in enumerate(data["difficulty"]):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: difficulty[{idx}] must be a mapping with 'level' and 'name'"
+            )
+        level = item.get("level")
+        name = item.get("name")
+        if isinstance(level, bool) or not isinstance(level, (int, str)):
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: difficulty[{idx}].level must be an integer, got {level!r}"
+            )
+        try:
+            level_int = int(level)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: difficulty[{idx}].level must be an integer, got {level!r}"
+            ) from exc
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Invalid taxonomy YAML in {path}: difficulty[{idx}] missing non-empty string 'name'"
+            )
+        difficulty_levels.add(level_int)
+        difficulty_names.add(name)
+
+    visuals = _extract_named_set(data["visual"], "visual", path)
+    formats = _extract_named_set(data["format"], "format", path)
 
     controlled_vocab = (
         domains | all_topics | all_methods | visuals | formats | difficulty_names
@@ -156,7 +257,7 @@ def load_taxonomy(taxonomy_path: Path | None = None) -> TaxonomySpec:
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8-sig") as f:
         for lineno, line in enumerate(f, start=1):
             stripped = line.strip()
             if not stripped:
@@ -235,19 +336,46 @@ def validate_source_image_path(
     return img_resolved, None
 
 
+def find_chapter_shard_files(shards_dir: Path, chapter: int) -> list[Path]:
+    """Return strictly matching `chXX_pN.jsonl` shard files sorted by `(int(N), name)`."""
+    if not shards_dir.is_dir():
+        return []
+    matched: list[tuple[int, str, Path]] = []
+    for p in shards_dir.iterdir():
+        if not p.is_file():
+            continue
+        m = SHARD_FILE_RE.match(p.name)
+        if m and int(m.group(1)) == chapter:
+            matched.append((int(m.group(2)), p.name, p))
+    matched.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in matched]
+
+
 def load_merged_shards(
     chapter: int,
     staging_dir: Path,
 ) -> tuple[list[dict[str, Any]], bool]:
     """
-    Read and merge `staging/enriched/shards/chXX_p*.jsonl` in memory in `id` order
+    Read and merge `staging/enriched/shards/chXX_pN.jsonl` in memory in `id` order
     without writing to disk. Rejects missing/non-str/duplicate IDs and validates
     1-to-1 alignment with raw IDs if `staging/chXX_raw.jsonl` exists.
 
     Returns `(merged_records, True)` if shard files exist, or `([], False)` otherwise.
     """
     shards_dir = staging_dir / "enriched" / "shards"
-    shard_files = sorted(shards_dir.glob(f"ch{chapter:02d}_p*.jsonl"))
+    shard_files = find_chapter_shard_files(shards_dir, chapter)
+    if shards_dir.is_dir():
+        matched_names = {p.name for p in shard_files}
+        stray_files = sorted(
+            p.name
+            for p in shards_dir.glob(f"ch{chapter:02d}_p*.jsonl")
+            if p.is_file() and p.name not in matched_names
+        )
+        if stray_files:
+            print(
+                f"[WARN] ch{chapter:02d}: ignoring non-standard shard file(s) in {shards_dir}: {stray_files}",
+                file=sys.stderr,
+            )
     if not shard_files:
         return [], False
 
@@ -848,10 +976,18 @@ def discover_enriched_chapters(staging_dir: Path, include_shards: bool = False) 
     enr_dir = staging_dir / "enriched"
     if enr_dir.is_dir():
         for p in enr_dir.glob("ch[0-9][0-9]_enriched.jsonl"):
-            found.add(int(p.name[2:4]))
+            ch = int(p.name[2:4])
+            if 1 <= ch <= 99:
+                found.add(ch)
     if include_shards and (enr_dir / "shards").is_dir():
-        for p in (enr_dir / "shards").glob("ch[0-9][0-9]_p*.jsonl"):
-            found.add(int(p.name[2:4]))
+        for p in (enr_dir / "shards").iterdir():
+            if not p.is_file():
+                continue
+            m = SHARD_FILE_RE.match(p.name)
+            if m:
+                ch = int(m.group(1))
+                if 1 <= ch <= 99:
+                    found.add(ch)
     return sorted(found)
 
 
@@ -906,7 +1042,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] No enriched chapters found in {staging_dir / 'enriched'}", file=sys.stderr)
         return 1
 
-    spec = load_taxonomy(taxonomy_path)
+    try:
+        spec = load_taxonomy(taxonomy_path)
+    except Exception as exc:
+        print(f"[ERROR] Failed to load taxonomy {taxonomy_path}: {exc}", file=sys.stderr)
+        return 1
 
     all_errors: list[str] = []
     for ch in chapters:

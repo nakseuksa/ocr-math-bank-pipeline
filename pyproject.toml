@@ -1,6 +1,6 @@
 [project]
 name = "ocr-math-bank-pipeline"
-version = "1.1.0"
+version = "1.2.0"
 description = "Reconstruct OCR-digitized mathematics textbooks, workbooks, and exam collections into a self-contained, multi-dimensionally tagged, solvability-verified question bank."
 readme = "README.md"
 requires-python = ">=3.9"

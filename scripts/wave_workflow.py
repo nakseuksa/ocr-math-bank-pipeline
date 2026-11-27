@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
 
 _WORKSPACES = globals().get("WORKSPACES") or []
 _ARGS = globals().get("args") or {}
@@ -58,8 +58,28 @@ WAVES_CONFIG_PATH = STAGING_DIR / "waves.json"
 TAXONOMY_PATH = ROOT_DIR / "taxonomy.yaml"
 
 RAW_FILE_RE = re.compile(r"^ch(\d+)_raw\.jsonl$")
+SHARD_FILE_RE = re.compile(r"^ch(\d{2})_p(\d+)\.jsonl$")
 DEFAULT_SKILL_SCRIPTS_DIR = (
     Path.home() / ".gemini" / "config" / "skills" / "ocr-math-bank-pipeline" / "scripts"
+)
+_REPRO_ENV_ALLOWLIST = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "PYTHONDONTWRITEBYTECODE",
 )
 
 ENRICH_RESULT_SCHEMA: dict[str, Any] = {
@@ -225,13 +245,219 @@ def _validate_repro_path(rp: str) -> tuple[Path | None, str | None]:
     return candidate, None
 
 
+def _build_repro_env() -> dict[str, str]:
+    """Construct a minimal sanitized environment for executing untrusted Repro scripts."""
+    sanitized: dict[str, str] = {}
+    for key in _REPRO_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            sanitized[key] = val
+    sanitized["PYTHONDONTWRITEBYTECODE"] = "1"
+    sanitized["PYTHONUTF8"] = "1"
+    sanitized["PYTHONIOENCODING"] = "utf-8"
+    return sanitized
+
+
+def _remove_path_force(path: Path) -> None:
+    """Safely remove a file, symlink, or directory tree at `path` if it exists."""
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            for dirpath, dirnames, filenames in os.walk(path):
+                for name in dirnames + filenames:
+                    try:
+                        os.chmod(os.path.join(dirpath, name), 0o700)
+                    except OSError:
+                        pass
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+            shutil.rmtree(path)
+    elif path.exists():
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            os.chmod(path, 0o700)
+            path.unlink(missing_ok=True)
+
+
+def _walk_repro_tree(repro_root: Path) -> tuple[set[Path], set[Path], dict[Path, str]]:
+    """
+    Walk `repro_root` without following symlinks.
+    Returns `(dirs, files, symlinks)` as paths relative to `repro_root`.
+    Ignores only `__pycache__` directories (when not symlinks) and `.pyc`/`.pyo` files
+    inside `__pycache__`; standalone `.pyc` files outside `__pycache__` and non-bytecode
+    files inside `__pycache__` are still tracked to block shadow-module bypasses.
+    """
+    dirs: set[Path] = set()
+    files: set[Path] = set()
+    symlinks: dict[Path, str] = {}
+
+    def _walk(curr_dir: Path, rel_prefix: Path, in_pycache: bool) -> None:
+        for entry in sorted(os.scandir(curr_dir), key=lambda e: e.name):
+            rel = rel_prefix / entry.name
+            if entry.is_symlink():
+                symlinks[rel] = os.readlink(entry.path)
+            elif entry.is_dir(follow_symlinks=False):
+                is_pc = in_pycache or entry.name == "__pycache__"
+                if not is_pc:
+                    dirs.add(rel)
+                _walk(Path(entry.path), rel, is_pc)
+            elif entry.is_file(follow_symlinks=False):
+                if in_pycache and rel.suffix.lower() in (".pyc", ".pyo"):
+                    continue
+                files.add(rel)
+
+    if repro_root.is_dir() and not repro_root.is_symlink():
+        _walk(repro_root, Path("."), False)
+    return dirs, files, symlinks
+
+
+def _snapshot_repro_dir() -> dict[str, Any]:
+    """
+    Capture a complete tree snapshot of `TESTS_REPRO_DIR` (all files regardless of extension,
+    all subdirectories, and symlinks; ignoring only `__pycache__` bytecode cache artifacts).
+    """
+    repro_root = TESTS_REPRO_DIR.resolve()
+    existed = TESTS_REPRO_DIR.is_dir() and not TESTS_REPRO_DIR.is_symlink()
+    dirs, file_rels, symlinks = _walk_repro_tree(repro_root) if existed else (set(), set(), {})
+    files: dict[Path, tuple[str, bytes]] = {}
+    for rel in sorted(file_rels):
+        raw = (repro_root / rel).read_bytes()
+        files[rel] = (hashlib.sha256(raw).hexdigest(), raw)
+    return {
+        "root": repro_root,
+        "exists": existed,
+        "dirs": dirs,
+        "files": files,
+        "symlinks": symlinks,
+    }
+
+
+def _verify_and_restore_repro_snapshot(
+    repro_snap: dict[str, Any],
+) -> list[str]:
+    """
+    Verify no file, fixture, subdirectory, or symlink under `TESTS_REPRO_DIR` was added,
+    modified, deleted, or type-replaced (e.g. file <-> directory / symlink).
+    Restores the exact snapshotted tree safely without crashing on PermissionError /
+    IsADirectoryError and returns a list of violation descriptions.
+    """
+    tampered: list[str] = []
+    repro_root: Path = repro_snap["root"]
+    existed: bool = bool(repro_snap.get("exists", False))
+    expected_dirs: set[Path] = repro_snap.get("dirs", set())
+    expected_files: dict[Path, tuple[str, bytes]] = repro_snap.get("files", {})
+    expected_symlinks: dict[Path, str] = repro_snap.get("symlinks", {})
+
+    if not existed:
+        if repro_root.is_symlink() or repro_root.exists():
+            if repro_root.is_dir() and not repro_root.is_symlink():
+                curr_dirs, curr_files, curr_symlinks = _walk_repro_tree(repro_root)
+                for rel in sorted(curr_files):
+                    tampered.append(f"{repro_root / rel} (unexpected added file)")
+                for rel in sorted(curr_symlinks):
+                    tampered.append(f"{repro_root / rel} (unexpected added symlink)")
+                for rel in sorted(curr_dirs):
+                    tampered.append(f"{repro_root / rel} (unexpected added directory)")
+            if not tampered:
+                tampered.append(f"{repro_root} (unexpected repro directory/entry created)")
+            _remove_path_force(repro_root)
+        return tampered
+
+    if repro_root.is_symlink() or not repro_root.is_dir():
+        tampered.append(f"{repro_root} (repro directory missing or replaced)")
+        _remove_path_force(repro_root)
+        repro_root.mkdir(parents=True, exist_ok=True)
+        curr_dirs, curr_files, curr_symlinks = set(), set(), {}
+    else:
+        curr_dirs, curr_files, curr_symlinks = _walk_repro_tree(repro_root)
+
+    known_paths = expected_dirs | set(expected_files.keys()) | set(expected_symlinks.keys())
+
+    # 1. Detect and remove any newly added unexpected files, symlinks, or subdirectories
+    for rel in sorted(curr_files - known_paths):
+        target = repro_root / rel
+        tampered.append(f"{target} (unexpected added file)")
+        _remove_path_force(target)
+    for rel in sorted(set(curr_symlinks.keys()) - known_paths):
+        target = repro_root / rel
+        tampered.append(f"{target} (unexpected added symlink)")
+        _remove_path_force(target)
+    for rel in sorted(
+        curr_dirs - known_paths,
+        key=lambda p: (len(p.parts), str(p)),
+        reverse=True,
+    ):
+        target = repro_root / rel
+        tampered.append(f"{target} (unexpected added directory)")
+        _remove_path_force(target)
+
+    # 2. Verify and restore expected directories (shallowest first)
+    for rel in sorted(expected_dirs, key=lambda p: (len(p.parts), str(p))):
+        target = repro_root / rel
+        if target.is_symlink():
+            tampered.append(f"{target} (directory replaced by symlink)")
+            _remove_path_force(target)
+            target.mkdir(parents=True, exist_ok=True)
+        elif target.is_file():
+            tampered.append(f"{target} (directory replaced by file)")
+            _remove_path_force(target)
+            target.mkdir(parents=True, exist_ok=True)
+        elif not target.is_dir():
+            tampered.append(f"{target} (directory missing/deleted)")
+            target.mkdir(parents=True, exist_ok=True)
+
+    # 3. Verify and restore expected regular files (all extensions, safe against dir/symlink replacement)
+    for rel, (expected_hash, orig_bytes) in sorted(expected_files.items()):
+        target = repro_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            tampered.append(f"{target} (file replaced by symlink)")
+            _remove_path_force(target)
+            target.write_bytes(orig_bytes)
+        elif target.is_dir():
+            tampered.append(f"{target} (file replaced by directory)")
+            _remove_path_force(target)
+            target.write_bytes(orig_bytes)
+        elif not target.is_file():
+            tampered.append(f"{target} (missing/deleted)")
+            target.write_bytes(orig_bytes)
+        else:
+            actual_hash = file_sha256(target)
+            if actual_hash != expected_hash:
+                tampered.append(
+                    f"{target} (expected sha256={expected_hash[:12]}..., got {actual_hash[:12]}...)"
+                )
+                target.write_bytes(orig_bytes)
+
+    # 4. Verify and restore any pre-existing symlinks
+    for rel, expected_target in sorted(expected_symlinks.items()):
+        target = repro_root / rel
+        if not target.is_symlink() or os.readlink(target) != expected_target:
+            tampered.append(f"{target} (symlink modified or deleted)")
+            _remove_path_force(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(expected_target, target)
+
+    return tampered
+
+
 def _is_invalid_repro_crash(proc: subprocess.CompletedProcess[str]) -> str | None:
     """Return crash classification if repro failed due to script/environment/timeout error."""
-    if proc.returncode == 124:
+    if bool(getattr(proc, "_timed_out", False)):
         return "TimeoutExpired"
     stderr = proc.stderr or ""
+    non_empty_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return None
+    last_line = non_empty_lines[-1]
     for token in INVALID_REPRO_ERROR_TOKENS:
-        if token in stderr:
+        if last_line.startswith(token) or last_line == token.rstrip(":"):
             return token.rstrip(":")
     return None
 
@@ -251,6 +477,21 @@ def _absorb_regression_repro(src_rp: Path, run_label: str) -> Path:
     return dst_rp
 
 
+def _find_chapter_shard_files(ch: int) -> list[Path]:
+    """Return strictly matching `chXX_p<N>.jsonl` shard files for chapter `ch`, sorted by shard index."""
+    if not SHARDS_DIR.is_dir():
+        return []
+    matched: list[tuple[int, Path]] = []
+    for p in sorted(SHARDS_DIR.glob(f"ch{ch:02d}_p*.jsonl")):
+        if not p.is_file():
+            continue
+        m = SHARD_FILE_RE.match(p.name)
+        if m and int(m.group(1)) == ch:
+            matched.append((int(m.group(2)), p))
+    matched.sort(key=lambda pair: (pair[0], pair[1].name))
+    return [p for _, p in matched]
+
+
 def _find_chapter_dirs(base_dir: Path, ch: int) -> list[Path]:
     """Return existing `chXX_*` directories directly inside `base_dir`."""
     if not base_dir.is_dir():
@@ -263,104 +504,226 @@ def _find_chapter_dirs(base_dir: Path, ch: int) -> list[Path]:
     )
 
 
+def _fingerprint_unit_artifacts(unit_chs: list[int]) -> dict[Path, str]:
+    """
+    Build a deterministic `Path -> typed-digest` fingerprint map covering all per-chapter
+    artifacts in `staging/enriched/shards/`, `staging/enriched/`, `reports/`,
+    `output/chXX_*`, and `flagged/chXX_*` for `unit_chs`.
+    """
+    fp: dict[Path, str] = {}
+
+    def _record_tree(entry_path: Path) -> None:
+        if entry_path.is_symlink():
+            fp[entry_path] = f"symlink:{os.readlink(entry_path)}"
+        elif entry_path.is_dir():
+            fp[entry_path] = "dir"
+            for child in sorted(os.scandir(entry_path), key=lambda e: e.name):
+                _record_tree(Path(child.path))
+        elif entry_path.is_file():
+            fp[entry_path] = f"file:{file_sha256(entry_path)}"
+
+    prefixes = tuple(f"ch{c:02d}_" for c in sorted(set(unit_chs)))
+    if not prefixes:
+        return fp
+    for base_dir in (SHARDS_DIR, ENRICHED_DIR, REPORTS_DIR, OUTPUT_DIR, FLAGGED_DIR):
+        if not base_dir.is_dir():
+            continue
+        for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+            if entry.name.startswith(prefixes):
+                _record_tree(Path(entry.path))
+    return fp
+
+
+def _diff_unit_fingerprints(
+    before: dict[Path, str],
+    after: dict[Path, str],
+) -> list[str]:
+    """Return human-readable descriptions of added, deleted, or modified unit artifact entries."""
+    diffs: list[str] = []
+    for p in sorted(set(before) | set(after), key=lambda x: str(x)):
+        b_val = before.get(p)
+        a_val = after.get(p)
+        if b_val == a_val:
+            continue
+        try:
+            disp = str(p.relative_to(ROOT_DIR)).replace("\\", "/")
+        except ValueError:
+            disp = str(p)
+        if b_val is None:
+            diffs.append(f"{disp} (added)")
+        elif a_val is None:
+            diffs.append(f"{disp} (deleted)")
+        else:
+            diffs.append(f"{disp} (modified)")
+    return diffs
+
+
 def _snapshot_unit_files(unit_chs: list[int]) -> dict[str, Any]:
     """
-    Snapshot all per-chapter artifacts for a review unit before Patcher runs:
-      - `staging/enriched/shards/chXX_p*.jsonl`
+    Snapshot all per-chapter artifacts for a review unit on disk under
+    `staging/.patch_snapshots/snap_<pid>_<rand>/` (streaming disk-to-disk via
+    `shutil.copy2` so images stay off the Python heap AND snapshot inodes remain
+    fully isolated from in-place file mutations):
+      - `staging/enriched/shards/chXX_p<N>.jsonl`
       - `staging/enriched/chXX_enriched.jsonl`
       - `reports/chXX_ocr_fixes.md` & `reports/chXX_audit_report.md`
-      - `output/chXX_*` & `flagged/chXX_*` directory trees (including empty subdirs)
+      - `output/chXX_*` & `flagged/chXX_*` directory trees
+      - any other pre-existing `chXX_*` entries in those directories
     """
-    shards: dict[Path, bytes] = {}
-    enriched: dict[Path, bytes] = {}
-    reports: dict[Path, bytes] = {}
-    tree_dirs: list[Path] = []
-    tree_files: dict[Path, bytes] = {}
+    snap_dir = STAGING_DIR / ".patch_snapshots" / f"snap_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    shards: dict[Path, Path] = {}
+    enriched: dict[Path, Path] = {}
+    reports: dict[Path, Path] = {}
+    output_dirs: dict[Path, Path] = {}
+    flagged_dirs: dict[Path, Path] = {}
+    extra_files: dict[Path, Path] = {}
+    extra_dirs: dict[Path, Path] = {}
 
-    for c in unit_chs:
-        if SHARDS_DIR.is_dir():
-            for p in sorted(SHARDS_DIR.glob(f"ch{c:02d}_p*.jsonl")):
-                if p.is_file():
-                    shards[p] = p.read_bytes()
-        enr = ENRICHED_DIR / f"ch{c:02d}_enriched.jsonl"
-        if enr.is_file():
-            enriched[enr] = enr.read_bytes()
-        for rep_name in (f"ch{c:02d}_ocr_fixes.md", f"ch{c:02d}_audit_report.md"):
-            rep = REPORTS_DIR / rep_name
-            if rep.is_file():
-                reports[rep] = rep.read_bytes()
-        for base_dir in (OUTPUT_DIR, FLAGGED_DIR):
-            for ch_dir in _find_chapter_dirs(base_dir, c):
-                tree_dirs.append(ch_dir)
-                for sub in sorted(ch_dir.rglob("*")):
-                    if sub.is_dir():
-                        tree_dirs.append(sub)
-                    elif sub.is_file():
-                        tree_files[sub] = sub.read_bytes()
+    try:
+        extra_idx = 0
+        for c in unit_chs:
+            for p in _find_chapter_shard_files(c):
+                bak = snap_dir / "shards" / p.name
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, bak)
+                shards[p] = bak
+            enr = ENRICHED_DIR / f"ch{c:02d}_enriched.jsonl"
+            if enr.is_file() and not enr.is_symlink():
+                bak = snap_dir / "enriched" / enr.name
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(enr, bak)
+                enriched[enr] = bak
+            for rep_name in (f"ch{c:02d}_ocr_fixes.md", f"ch{c:02d}_audit_report.md"):
+                rep = REPORTS_DIR / rep_name
+                if rep.is_file() and not rep.is_symlink():
+                    bak = snap_dir / "reports" / rep.name
+                    bak.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(rep, bak)
+                    reports[rep] = bak
+            for ch_dir in _find_chapter_dirs(OUTPUT_DIR, c):
+                bak_dir = snap_dir / "output" / ch_dir.name
+                bak_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(ch_dir, bak_dir, copy_function=shutil.copy2)
+                output_dirs[ch_dir] = bak_dir
+            for ch_dir in _find_chapter_dirs(FLAGGED_DIR, c):
+                bak_dir = snap_dir / "flagged" / ch_dir.name
+                bak_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(ch_dir, bak_dir, copy_function=shutil.copy2)
+                flagged_dirs[ch_dir] = bak_dir
+
+            prefix = f"ch{c:02d}_"
+            known = set(shards) | set(enriched) | set(reports) | set(output_dirs) | set(flagged_dirs)
+            for base_dir in (SHARDS_DIR, ENRICHED_DIR, REPORTS_DIR, OUTPUT_DIR, FLAGGED_DIR):
+                if not base_dir.is_dir():
+                    continue
+                for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+                    if not entry.name.startswith(prefix):
+                        continue
+                    ep = Path(entry.path)
+                    if ep in known:
+                        continue
+                    extra_idx += 1
+                    if entry.is_dir(follow_symlinks=False):
+                        bak_d = snap_dir / "extra" / f"{extra_idx}_{entry.name}"
+                        bak_d.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(ep, bak_d, copy_function=shutil.copy2)
+                        extra_dirs[ep] = bak_d
+                    elif entry.is_file(follow_symlinks=False):
+                        bak_f = snap_dir / "extra" / f"{extra_idx}_{entry.name}"
+                        bak_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(ep, bak_f)
+                        extra_files[ep] = bak_f
+    except Exception:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
 
     return {
+        "snapshot_dir": snap_dir,
         "shards": shards,
         "enriched": enriched,
         "reports": reports,
-        "tree_dirs": tree_dirs,
-        "tree_files": tree_files,
+        "output_dirs": output_dirs,
+        "flagged_dirs": flagged_dirs,
+        "extra_files": extra_files,
+        "extra_dirs": extra_dirs,
     }
 
 
 def _restore_unit_files(unit_chs: list[int], snapshot: dict[str, Any]) -> None:
-    """Restore shards, merged enriched JSONLs, reports, and output/flagged trees to pre-patch state."""
-    shards: dict[Path, bytes] = snapshot.get("shards", {})
-    enriched: dict[Path, bytes] = snapshot.get("enriched", {})
-    reports: dict[Path, bytes] = snapshot.get("reports", {})
-    tree_dirs: list[Path] = snapshot.get("tree_dirs", [])
-    tree_files: dict[Path, bytes] = snapshot.get("tree_files", {})
+    """Restore shards, merged enriched JSONLs, reports, and output/flagged trees from disk snapshot."""
+    shards: dict[Path, Path] = snapshot.get("shards", {})
+    enriched: dict[Path, Path] = snapshot.get("enriched", {})
+    reports: dict[Path, Path] = snapshot.get("reports", {})
+    output_dirs: dict[Path, Path] = snapshot.get("output_dirs", {})
+    flagged_dirs: dict[Path, Path] = snapshot.get("flagged_dirs", {})
+    extra_files: dict[Path, Path] = snapshot.get("extra_files", {})
+    extra_dirs: dict[Path, Path] = snapshot.get("extra_dirs", {})
 
     for c in unit_chs:
-        if SHARDS_DIR.is_dir():
-            for p in sorted(SHARDS_DIR.glob(f"ch{c:02d}_p*.jsonl")):
-                if p not in shards:
-                    p.unlink(missing_ok=True)
-        enr = ENRICHED_DIR / f"ch{c:02d}_enriched.jsonl"
-        if enr not in enriched and enr.is_file():
-            enr.unlink(missing_ok=True)
-        for rep_name in (f"ch{c:02d}_ocr_fixes.md", f"ch{c:02d}_audit_report.md"):
-            rep = REPORTS_DIR / rep_name
-            if rep not in reports and rep.is_file():
-                rep.unlink(missing_ok=True)
-        for base_dir in (OUTPUT_DIR, FLAGGED_DIR):
-            for ch_dir in _find_chapter_dirs(base_dir, c):
-                shutil.rmtree(ch_dir)
+        prefix = f"ch{c:02d}_"
+        for base_dir in (SHARDS_DIR, ENRICHED_DIR, REPORTS_DIR, OUTPUT_DIR, FLAGGED_DIR):
+            if not base_dir.is_dir():
+                continue
+            for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
+                if entry.name.startswith(prefix):
+                    _remove_path_force(Path(entry.path))
 
     max_shard_mtime_ns: dict[int, int] = {}
-    for p, raw_bytes in shards.items():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(raw_bytes)
-        m = re.match(r"^ch(\d{2})_p\d+\.jsonl$", p.name)
+    for orig_p, bak_p in shards.items():
+        orig_p.parent.mkdir(parents=True, exist_ok=True)
+        _remove_path_force(orig_p)
+        shutil.copy2(bak_p, orig_p)
+        m = SHARD_FILE_RE.match(orig_p.name)
         if m:
             ch_num = int(m.group(1))
-            st_ns = p.stat().st_mtime_ns
+            st_ns = orig_p.stat().st_mtime_ns
             if st_ns > max_shard_mtime_ns.get(ch_num, 0):
                 max_shard_mtime_ns[ch_num] = st_ns
 
-    for p, raw_bytes in enriched.items():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(raw_bytes)
-        m = re.match(r"^ch(\d{2})_enriched\.jsonl$", p.name)
+    for orig_p, bak_p in enriched.items():
+        orig_p.parent.mkdir(parents=True, exist_ok=True)
+        _remove_path_force(orig_p)
+        shutil.copy2(bak_p, orig_p)
+        m = re.match(r"^ch(\d{2})_enriched\.jsonl$", orig_p.name)
         if m:
             ch_num = int(m.group(1))
             shard_ns = max_shard_mtime_ns.get(ch_num, 0)
-            if shard_ns and p.stat().st_mtime_ns < shard_ns:
-                os.utime(p, ns=(shard_ns, shard_ns))
+            if shard_ns and orig_p.stat().st_mtime_ns <= shard_ns:
+                bumped = shard_ns + 1_000_000
+                os.utime(orig_p, ns=(bumped, bumped))
 
-    for p, raw_bytes in reports.items():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(raw_bytes)
+    for orig_p, bak_p in reports.items():
+        orig_p.parent.mkdir(parents=True, exist_ok=True)
+        _remove_path_force(orig_p)
+        shutil.copy2(bak_p, orig_p)
 
-    for d in tree_dirs:
-        d.mkdir(parents=True, exist_ok=True)
-    for p, raw_bytes in tree_files.items():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(raw_bytes)
+    for orig_p, bak_p in extra_files.items():
+        orig_p.parent.mkdir(parents=True, exist_ok=True)
+        _remove_path_force(orig_p)
+        shutil.copy2(bak_p, orig_p)
+
+    for dir_map in (output_dirs, flagged_dirs, extra_dirs):
+        for orig_dir, bak_dir in dir_map.items():
+            orig_dir.parent.mkdir(parents=True, exist_ok=True)
+            _remove_path_force(orig_dir)
+            shutil.copytree(bak_dir, orig_dir, copy_function=shutil.copy2)
+
+
+def _cleanup_unit_snapshot(snapshot: dict[str, Any] | None) -> None:
+    """Remove temporary on-disk snapshot directory and prune empty `.patch_snapshots` parent."""
+    if not snapshot:
+        return
+    snap_dir = snapshot.get("snapshot_dir")
+    if isinstance(snap_dir, Path):
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        parent = snap_dir.parent
+        if parent.is_dir() and parent.name == ".patch_snapshots":
+            try:
+                if not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
 
 
 def resolve_script(
@@ -434,19 +797,26 @@ def run_cli(
     cmd: list[str],
     check: bool = True,
     timeout: float | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a Python CLI script inside ROOT_DIR with UTF-8 output captured and optional timeout."""
+    run_env = (
+        {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        if env is not None
+        else {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    )
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(ROOT_DIR),
-            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            env=run_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
         )
+        setattr(proc, "_timed_out", False)
     except subprocess.TimeoutExpired as exc:
         out_str = _coerce_text(exc.stdout)
         err_str = _coerce_text(exc.stderr)
@@ -455,6 +825,7 @@ def run_cli(
         proc = subprocess.CompletedProcess(
             cmd, returncode=124, stdout=out_str, stderr=combined_err
         )
+        setattr(proc, "_timed_out", True)
     if proc.stdout.strip():
         for line in proc.stdout.strip().splitlines():
             _emit_log(line)
@@ -489,8 +860,9 @@ def resolve_python_bin() -> str:
                 [cand, "-c", "import yaml"],
                 capture_output=True,
                 text=True,
+                timeout=15,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             errors.append(f"{cand}: {exc}")
             continue
         if proc.returncode == 0:
@@ -509,7 +881,7 @@ def build_validate_cmd(
     python_bin: str,
     skill_scripts_dir: str | Path | None = None,
 ) -> list[str]:
-    """Build validate_enriched.py command, passing --merge-shards only if shards exist."""
+    """Build validate_enriched.py command, passing --merge-shards only if strict shards exist."""
     script_path = resolve_script("validate_enriched.py", skill_scripts_dir=skill_scripts_dir)
     cmd = [
         python_bin,
@@ -519,14 +891,14 @@ def build_validate_cmd(
         "--chapters",
         str(ch),
     ]
-    if SHARDS_DIR.is_dir() and any(SHARDS_DIR.glob(f"ch{ch:02d}_p*.jsonl")):
+    if _find_chapter_shard_files(ch):
         cmd.append("--merge-shards")
     return cmd
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8-sig") as f:
         for lineno, line in enumerate(f, start=1):
             stripped = line.strip()
             if not stripped:
@@ -543,6 +915,31 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _hash_raw_slice(slice_recs: list[dict[str, Any]]) -> str:
+    """Compute canonical JSON SHA-256 digest of a raw chapter slice."""
+    payload = json.dumps(slice_recs, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _shard_omits_nonempty_hint(path: Path, raw_slice: list[dict[str, Any]]) -> bool:
+    """Return True if any shard record omits `book_solution_hint` while raw has a non-empty hint."""
+    try:
+        recs = load_jsonl(path)
+    except Exception:
+        return True
+    raw_by_id = {
+        r["id"]: r
+        for r in raw_slice
+        if isinstance(r, dict) and isinstance(r.get("id"), str)
+    }
+    for r in recs:
+        raw = raw_by_id.get(r.get("id"))
+        if raw is not None and "book_solution_hint" in raw and "book_solution_hint" not in r:
+            if bool(raw["book_solution_hint"]):
+                return True
+    return False
+
+
 def is_valid_shard_file(
     path: Path,
     expected_ids: list[str],
@@ -551,7 +948,7 @@ def is_valid_shard_file(
     """
     Return True iff `path` exists, parses cleanly as JSONL, aligns 1-to-1 with `expected_ids`,
     has valid `audit.status` types when present, and (when `raw_slice` is provided) matches
-    the immutable raw baseline fields.
+    the immutable raw baseline fields (aligned with `validate_enriched.py`).
     """
     if not path.is_file():
         return False
@@ -594,11 +991,8 @@ def is_valid_shard_file(
                 return False
             if "source_images" in raw and r.get("source_images") != raw["source_images"]:
                 return False
-            if "book_solution_hint" in raw:
-                if "book_solution_hint" in r:
-                    if r["book_solution_hint"] != raw["book_solution_hint"]:
-                        return False
-                elif bool(raw["book_solution_hint"]):
+            if "book_solution_hint" in raw and "book_solution_hint" in r:
+                if r["book_solution_hint"] != raw["book_solution_hint"]:
                     return False
             if "question" in raw:
                 audit = r.get("audit")
@@ -624,19 +1018,24 @@ def is_valid_shard_file(
 
 
 def _scan_raw_chapter_emptiness(staging_dir: Path | None = None) -> tuple[list[int], list[int]]:
-    """Scan `staging/ch*_raw.jsonl` and return `(empty_chapters, non_empty_chapters)`."""
+    """Scan `staging/ch*_raw.jsonl` (chapters 1..99) and return `(empty_chapters, non_empty_chapters)`."""
     s_dir = staging_dir or STAGING_DIR
     if not s_dir.is_dir():
         return [], []
     empty: list[int] = []
     non_empty: list[int] = []
-    for p in s_dir.glob("ch*_raw.jsonl"):
+    for p in sorted(s_dir.glob("ch*_raw.jsonl")):
         m = RAW_FILE_RE.match(p.name)
         if not m:
             continue
         ch = int(m.group(1))
+        if not (1 <= ch <= 99):
+            _emit_log(
+                f"[WARN] Ignoring raw file with out-of-range chapter number (expected 1..99): {p.name}"
+            )
+            continue
         has_records = False
-        with p.open("r", encoding="utf-8") as f:
+        with p.open("r", encoding="utf-8-sig") as f:
             for line in f:
                 if line.strip():
                     has_records = True
@@ -661,7 +1060,7 @@ def plan_balanced_waves(
     exclude_chapters: set[int] | None = None,
 ) -> tuple[dict[int, list[int]], list[int]]:
     """
-    Scan `staging/ch*_raw.jsonl`, skip 0-question empty chapters and `exclude_chapters`,
+    Scan `staging/ch*_raw.jsonl` (chapters 1..99), skip 0-question empty chapters and `exclude_chapters`,
     and partition remaining chapters into balanced waves `1..K` where each image adds
     `+0.5` weight to the chapter's question count.
     Returns `(waves_dict, empty_chapters)`.
@@ -673,10 +1072,16 @@ def plan_balanced_waves(
 
     found_files: list[tuple[int, Path]] = []
     if s_dir.is_dir():
-        for p in s_dir.glob("ch*_raw.jsonl"):
+        for p in sorted(s_dir.glob("ch*_raw.jsonl")):
             m = RAW_FILE_RE.match(p.name)
             if m:
-                found_files.append((int(m.group(1)), p))
+                ch = int(m.group(1))
+                if not (1 <= ch <= 99):
+                    _emit_log(
+                        f"[WARN] Ignoring raw file with out-of-range chapter number (expected 1..99): {p.name}"
+                    )
+                    continue
+                found_files.append((ch, p))
 
     for ch, path in sorted(found_files, key=lambda x: x[0]):
         recs = load_jsonl(path)
@@ -864,7 +1269,7 @@ def save_wave_state(state: dict[str, Any], state_path: Path | None = None) -> No
     )
     payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     try:
-        with tmp_path.open("w", encoding="utf-8") as f:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
@@ -901,6 +1306,8 @@ def build_chapter_state_entry(
     rev_info: dict[str, Any],
     run_reviewer: bool,
     raw_sha256: str | None = None,
+    taxonomy_sha256: str | None = None,
+    shard_raw_hashes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     enr_path = ENRICHED_DIR / f"ch{ch:02d}_enriched.jsonl"
     enr_recs: list[dict[str, Any]] = []
@@ -934,7 +1341,13 @@ def build_chapter_state_entry(
         ch_status = "approved"
     elif verdict == "VALIDATED_NO_REVIEW":
         ch_status = "validated"
-    elif verdict in {"VALIDATE_FAILED", "EXPORT_FAILED", "UNREVIEWED_ERROR"}:
+    elif verdict in {
+        "PRECHECK_FAILED",
+        "ENRICH_FAILED",
+        "VALIDATE_FAILED",
+        "EXPORT_FAILED",
+        "UNREVIEWED_ERROR",
+    }:
         ch_status = "failed"
     else:
         ch_status = "rejected"
@@ -950,9 +1363,14 @@ def build_chapter_state_entry(
         "sampled_pass_count": rev_info.get("sampled_pass_count", 0),
         "false_pass_count": rev_info.get("false_pass_count", 0),
         "review_report": rev_info.get("report_path", ""),
+        "script_version": SCRIPT_VERSION,
     }
     if raw_sha256:
         entry["raw_sha256"] = raw_sha256
+    if taxonomy_sha256:
+        entry["taxonomy_sha256"] = taxonomy_sha256
+    if shard_raw_hashes:
+        entry["shard_raw_hashes"] = dict(shard_raw_hashes)
     if "review_unit_chapters" in rev_info:
         entry["review_unit_chapters"] = list(rev_info["review_unit_chapters"])
     if "initial_false_pass_count" in rev_info:
@@ -982,6 +1400,7 @@ def _load_taxonomy_yaml(python_bin: str, taxonomy_path: Path) -> dict[str, Any]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=30,
         )
         return json.loads(proc.stdout)
 
@@ -1083,8 +1502,12 @@ def find_missing_hint_ids(records: list[dict[str, Any]]) -> list[str]:
     """Identify records with empty `book_solution_hint` or `MISSING_SOLUTION_HINT` flag."""
     missing: list[str] = []
     for r in records:
-        hint = (r.get("book_solution_hint") or "").strip()
-        flags = r.get("ocr_precheck_flags") or []
+        if not isinstance(r, dict):
+            continue
+        raw_hint = r.get("book_solution_hint")
+        hint = raw_hint.strip() if isinstance(raw_hint, str) else ""
+        raw_flags = r.get("ocr_precheck_flags")
+        flags = raw_flags if isinstance(raw_flags, (list, tuple, set)) else []
         if not hint or "MISSING_SOLUTION_HINT" in flags:
             rid = r.get("id")
             if isinstance(rid, str) and rid:
@@ -1291,6 +1714,9 @@ async def main() -> None:
     run_reviewer = bool(run_args.get("run_reviewer", True))
     max_fix_rounds = int(run_args.get("max_fix_rounds", 1))
     repro_timeout = int(run_args.get("repro_timeout", 120))
+    cli_timeout = int(run_args.get("cli_timeout", 300))
+    enrich_retries = max(0, int(run_args.get("enrich_retries", 0)))
+    mark_pilot = bool(run_args.get("mark_pilot", False))
     target_wave_weight = float(run_args.get("wave_target_qs", 250))
 
     state = load_wave_state()
@@ -1369,12 +1795,22 @@ async def main() -> None:
                     "Recommend locking staging/waves.json via `python scripts/init_project.py --plan-waves`."
                 )
 
+    curr_taxonomy_sha256 = file_sha256(TAXONOMY_PATH) if TAXONOMY_PATH.is_file() else ""
     raw_hashes: dict[int, str] = {}
     for c in target_chapters:
         raw_p = STAGING_DIR / f"ch{c:02d}_raw.jsonl"
         if raw_p.is_file():
             raw_hashes[c] = file_sha256(raw_p)
 
+    raw_stale_chapters: set[int] = set()
+    for c in target_chapters:
+        ch_entry = state["chapters"].get(f"ch{c:02d}", {})
+        stored_raw_hash = ch_entry.get("raw_sha256")
+        curr_raw_hash = raw_hashes.get(c)
+        if stored_raw_hash and curr_raw_hash is not None and stored_raw_hash != curr_raw_hash:
+            raw_stale_chapters.add(c)
+
+    revalidate_only_chapters: list[int] = []
     if skip_completed:
         active_chapters: list[int] = []
         skipped_chapters: list[int] = []
@@ -1385,20 +1821,35 @@ async def main() -> None:
                 enr_path = ENRICHED_DIR / f"ch{c:02d}_enriched.jsonl"
                 stored_hash = ch_entry.get("raw_sha256")
                 curr_hash = raw_hashes.get(c)
+                raw_up_to_date = False
                 if stored_hash:
                     if curr_hash is not None and stored_hash == curr_hash:
-                        skipped_chapters.append(c)
-                        continue
-                    log(f"[STALE] ch{c:02d} raw content changed -> re-running")
+                        raw_up_to_date = True
                 else:
                     if (
                         enr_path.is_file()
                         and raw_path.is_file()
                         and enr_path.stat().st_mtime_ns >= raw_path.stat().st_mtime_ns
                     ):
-                        skipped_chapters.append(c)
+                        raw_up_to_date = True
+
+                if raw_up_to_date:
+                    stored_tax_hash = ch_entry.get("taxonomy_sha256")
+                    if (
+                        stored_tax_hash
+                        and curr_taxonomy_sha256
+                        and stored_tax_hash != curr_taxonomy_sha256
+                    ):
+                        log(
+                            f"[STALE] ch{c:02d} taxonomy.yaml changed -> "
+                            "re-validating & re-exporting (skipping Enricher)"
+                        )
+                        revalidate_only_chapters.append(c)
+                        active_chapters.append(c)
                         continue
-                    log(f"[STALE] ch{c:02d} raw content changed -> re-running")
+                    skipped_chapters.append(c)
+                    continue
+                log(f"[STALE] ch{c:02d} raw content changed -> re-running")
             active_chapters.append(c)
         if skipped_chapters:
             log(f"[RESUME] Skipping already-approved chapters: {skipped_chapters}")
@@ -1406,36 +1857,104 @@ async def main() -> None:
         active_chapters = list(target_chapters)
 
     if not active_chapters:
+        if mark_pilot:
+            def _mark_skipped_pilot(s: dict[str, Any]) -> None:
+                existing_pilot = {int(c) for c in s.get("pilot_completed", [])}
+                approved_targets = {
+                    c
+                    for c in target_chapters
+                    if s.get("chapters", {}).get(f"ch{c:02d}", {}).get("status") == "approved"
+                }
+                if approved_targets:
+                    s["pilot_completed"] = sorted(existing_pilot | approved_targets)
+
+            state = update_wave_state(_mark_skipped_pilot)
         log("[DONE] All target chapters are already approved in staging/wave_state.json.")
         return
 
     log(
         f"Target run={run_label}, active_chapters={active_chapters}, "
         f"shard_size={shard_size}, concurrency={batch_concurrency}, "
-        f"review_concurrency={review_concurrency}, repro_timeout={repro_timeout}s"
+        f"review_concurrency={review_concurrency}, repro_timeout={repro_timeout}s, "
+        f"cli_timeout={cli_timeout}s"
     )
 
+    revalidate_only_set = set(revalidate_only_chapters)
+    enrich_target_chapters = [c for c in active_chapters if c not in revalidate_only_set]
+    failed_chapters: dict[int, str] = {}
+    counts_by_ch: dict[int, int] = {}
+    img_counts_by_ch: dict[int, int] = {}
+    missing_hint_by_ch: dict[int, list[str]] = {}
+    shard_raw_hashes_by_ch: dict[int, dict[str, str]] = {}
+
+    for ch in revalidate_only_chapters:
+        prev_hashes = state.get("chapters", {}).get(f"ch{ch:02d}", {}).get("shard_raw_hashes")
+        if isinstance(prev_hashes, dict):
+            shard_raw_hashes_by_ch[ch] = dict(prev_hashes)
+        raw_path = STAGING_DIR / f"ch{ch:02d}_raw.jsonl"
+        if raw_path.is_file():
+            try:
+                reval_raw_recs = load_jsonl(raw_path)
+                counts_by_ch[ch] = len(reval_raw_recs)
+                img_counts_by_ch[ch] = sum(1 for r in reval_raw_recs if r.get("source_images"))
+                missing_hint_by_ch[ch] = find_missing_hint_ids(reval_raw_recs)
+            except Exception:
+                counts_by_ch[ch] = 0
+                img_counts_by_ch[ch] = 0
+                missing_hint_by_ch[ch] = []
+
     # ------------------------------------------------------------------
-    # Phase 1: Precheck
+    # Phase 1: Precheck (per-chapter fault isolation)
     # ------------------------------------------------------------------
-    phase("Precheck")
-    precheck_script = resolve_script("precheck_geometry_symbols.py", skill_scripts_dir=skill_scripts_dir)
-    run_cli(
-        [
-            python_bin,
-            str(precheck_script),
-            "--root-dir",
-            str(ROOT_DIR),
-            "--chapters",
-            *[str(c) for c in active_chapters],
-        ]
-    )
+    prechecked_chapters: list[int] = []
+    if enrich_target_chapters:
+        phase("Precheck")
+        precheck_script = resolve_script(
+            "precheck_geometry_symbols.py", skill_scripts_dir=skill_scripts_dir
+        )
+        for ch in enrich_target_chapters:
+            pre_proc = run_cli(
+                [
+                    python_bin,
+                    str(precheck_script),
+                    "--root-dir",
+                    str(ROOT_DIR),
+                    "--chapters",
+                    str(ch),
+                ],
+                check=False,
+                timeout=cli_timeout,
+            )
+            if pre_proc.returncode != 0:
+                pre_err = (pre_proc.stdout + "\n" + pre_proc.stderr).strip()
+                failed_chapters[ch] = f"PRECHECK_FAILED: {pre_err[:1000]}"
+                log(
+                    f"[ERROR] ch{ch:02d} failed precheck_geometry_symbols (rc={pre_proc.returncode}) -> "
+                    "recording failed status and continuing remaining chapters."
+                )
+                pre_fail_entry = build_chapter_state_entry(
+                    ch,
+                    {"verdict": "PRECHECK_FAILED", "error": pre_err[:1000]},
+                    run_reviewer=False,
+                    raw_sha256=raw_hashes.get(ch),
+                    taxonomy_sha256=curr_taxonomy_sha256,
+                )
+                state = update_wave_state(
+                    lambda s, k=f"ch{ch:02d}", e=pre_fail_entry: s.setdefault("chapters", {}).__setitem__(k, e)
+                )
+                continue
+            prechecked_chapters.append(ch)
+    elif revalidate_only_chapters:
+        log(
+            f"[RESUME] Skipping Precheck & Enrich for taxonomy-only revalidation chapters: "
+            f"{revalidate_only_chapters}"
+        )
 
     # Snapshot read-only baselines before any LLM agents run (H2)
     baseline_hashes: dict[Path, str] = {}
     if TAXONOMY_PATH.is_file():
         baseline_hashes[TAXONOMY_PATH] = file_sha256(TAXONOMY_PATH)
-    for ch in active_chapters:
+    for ch in sorted(set(prechecked_chapters) | revalidate_only_set):
         raw_path = STAGING_DIR / f"ch{ch:02d}_raw.jsonl"
         if raw_path.is_file():
             h = file_sha256(raw_path)
@@ -1443,124 +1962,202 @@ async def main() -> None:
             baseline_hashes[raw_path] = h
 
     # ------------------------------------------------------------------
-    # Phase 2: Enrich (sharded + content-aware checkpoint/resume + batched parallel)
+    # Phase 2: Enrich (sharded + content-aware checkpoint/resume + per-shard isolation)
     # ------------------------------------------------------------------
-    phase("Enrich")
-    taxonomy_summary = build_taxonomy_summary(python_bin)
-    enrich_tasks: list[dict[str, Any]] = []
-    counts_by_ch: dict[int, int] = {}
-    img_counts_by_ch: dict[int, int] = {}
-    missing_hint_by_ch: dict[int, list[str]] = {}
+    enriched_chapters: list[int] = []
+    if prechecked_chapters:
+        phase("Enrich")
+        taxonomy_summary = build_taxonomy_summary(python_bin)
+        enrich_tasks: list[dict[str, Any]] = []
 
-    for ch in active_chapters:
-        raw_path = STAGING_DIR / f"ch{ch:02d}_raw.jsonl"
-        raw_records = load_jsonl(raw_path)
-        counts_by_ch[ch] = len(raw_records)
-        img_counts_by_ch[ch] = sum(1 for r in raw_records if r.get("source_images"))
-        missing_hint_by_ch[ch] = find_missing_hint_ids(raw_records)
+        for ch in prechecked_chapters:
+            raw_path = STAGING_DIR / f"ch{ch:02d}_raw.jsonl"
+            raw_records = load_jsonl(raw_path)
+            counts_by_ch[ch] = len(raw_records)
+            img_counts_by_ch[ch] = sum(1 for r in raw_records if r.get("source_images"))
+            missing_hint_by_ch[ch] = find_missing_hint_ids(raw_records)
 
-        audit_path = SYMBOL_AUDIT_DIR / f"ch{ch:02d}_symbol_audit.json"
-        audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
-        suspect_by_id = {
-            r["id"]: {
-                "id": r["id"],
-                "suspect_reasons": r["suspect_reasons"],
-                "near_miss_combos": r["near_miss_combos"],
-                "diff": r["diff"],
+            audit_path = SYMBOL_AUDIT_DIR / f"ch{ch:02d}_symbol_audit.json"
+            audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
+            suspect_by_id = {
+                r["id"]: {
+                    "id": r["id"],
+                    "suspect_reasons": r["suspect_reasons"],
+                    "near_miss_combos": r["near_miss_combos"],
+                    "diff": r["diff"],
+                }
+                for r in audit_data.get("records", [])
+                if r.get("is_suspect")
             }
-            for r in audit_data.get("records", [])
-            if r.get("is_suspect")
-        }
 
-        num_shards = max(1, math.ceil(len(raw_records) / max(1, shard_size)))
-        if SHARDS_DIR.is_dir():
-            for stale in sorted(SHARDS_DIR.glob(f"ch{ch:02d}_p*.jsonl")):
-                if num_shards == 1:
-                    stale.unlink()
-                    log(f"[CLEANUP] Removed stale shard {stale.relative_to(ROOT_DIR)}")
-                else:
-                    suffix = stale.stem.split("_p", 1)[-1]
-                    if suffix.isdigit() and int(suffix) > num_shards:
+            num_shards = max(1, math.ceil(len(raw_records) / max(1, shard_size)))
+            if SHARDS_DIR.is_dir():
+                strict_shards = _find_chapter_shard_files(ch)
+                strict_set = set(strict_shards)
+                for cand in sorted(SHARDS_DIR.glob(f"ch{ch:02d}_p*.jsonl")):
+                    if cand.is_file() and cand not in strict_set:
+                        log(
+                            f"[WARN] Ignoring stray non-matching shard file "
+                            f"{cand.relative_to(ROOT_DIR)} (expected ch{ch:02d}_p<N>.jsonl)"
+                        )
+                for stale in strict_shards:
+                    m_sh = SHARD_FILE_RE.match(stale.name)
+                    if num_shards == 1:
+                        stale.unlink()
+                        log(f"[CLEANUP] Removed stale shard {stale.relative_to(ROOT_DIR)}")
+                    elif m_sh and int(m_sh.group(2)) > num_shards:
                         stale.unlink()
                         log(f"[CLEANUP] Removed stale shard {stale.relative_to(ROOT_DIR)}")
 
-        ch_has_pending_shards = False
-        for shard_idx in range(num_shards):
-            slice_recs = raw_records[shard_idx * shard_size : (shard_idx + 1) * shard_size]
-            expected_ids = [r["id"] for r in slice_recs]
-            if num_shards == 1:
-                shard_label = f"ch{ch:02d}_full"
-                out_path = ENRICHED_DIR / f"ch{ch:02d}_enriched.jsonl"
-                out_rel = f"staging/enriched/ch{ch:02d}_enriched.jsonl"
+            stored_shard_hashes = (
+                state.get("chapters", {}).get(f"ch{ch:02d}", {}).get("shard_raw_hashes")
+            )
+            ch_has_pending_shards = False
+            for shard_idx in range(num_shards):
+                slice_recs = raw_records[shard_idx * shard_size : (shard_idx + 1) * shard_size]
+                expected_ids = [r["id"] for r in slice_recs]
+                if num_shards == 1:
+                    shard_label = f"ch{ch:02d}_full"
+                    out_path = ENRICHED_DIR / f"ch{ch:02d}_enriched.jsonl"
+                    out_rel = f"staging/enriched/ch{ch:02d}_enriched.jsonl"
+                else:
+                    p_num = shard_idx + 1
+                    shard_label = f"ch{ch:02d}_p{p_num}"
+                    out_path = SHARDS_DIR / f"ch{ch:02d}_p{p_num}.jsonl"
+                    out_rel = f"staging/enriched/shards/ch{ch:02d}_p{p_num}.jsonl"
+
+                curr_slice_hash = _hash_raw_slice(slice_recs)
+                shard_raw_hashes_by_ch.setdefault(ch, {})[shard_label] = curr_slice_hash
+                stored_slice_hash = (
+                    stored_shard_hashes.get(shard_label)
+                    if isinstance(stored_shard_hashes, dict)
+                    else None
+                )
+                shard_raw_changed = False
+                if stored_slice_hash is not None:
+                    if stored_slice_hash != curr_slice_hash:
+                        shard_raw_changed = True
+                elif ch in raw_stale_chapters and out_path.is_file():
+                    if _shard_omits_nonempty_hint(out_path, slice_recs):
+                        shard_raw_changed = True
+
+                if (
+                    skip_completed
+                    and not shard_raw_changed
+                    and is_valid_shard_file(out_path, expected_ids, raw_slice=slice_recs)
+                ):
+                    log(f"[RESUME] Skip valid existing shard {out_rel} ({len(expected_ids)} records)")
+                    continue
+
+                if shard_raw_changed:
+                    log(f"[STALE] Shard {out_rel} raw slice changed -> re-enriching")
+
+                # Delete stale/invalid output file before launching Enricher so a no-op Enricher
+                # cannot silently pass Phase 3 using stale disk files (M4).
+                if out_path.is_file():
+                    out_path.unlink(missing_ok=True)
+                    log(f"[CLEANUP] Removed stale target {out_rel} prior to re-enrich")
+
+                ch_has_pending_shards = True
+                suspect_slice = [suspect_by_id[rid] for rid in expected_ids if rid in suspect_by_id]
+                shard_missing_hints = find_missing_hint_ids(slice_recs)
+                enrich_tasks.append(
+                    {
+                        "chapter": ch,
+                        "shard_label": shard_label,
+                        "output_rel": out_rel,
+                        "expected_ids": expected_ids,
+                        "suspect_slice": suspect_slice,
+                        "missing_hint_ids": shard_missing_hints,
+                    }
+                )
+
+            if num_shards > 1 and ch_has_pending_shards:
+                stale_merged = ENRICHED_DIR / f"ch{ch:02d}_enriched.jsonl"
+                if stale_merged.is_file():
+                    stale_merged.unlink(missing_ok=True)
+                    log(
+                        f"[CLEANUP] Removed stale merged file staging/enriched/ch{ch:02d}_enriched.jsonl "
+                        "prior to sharded re-enrich"
+                    )
+
+        enrich_failed_by_ch: dict[int, list[str]] = {}
+        if enrich_tasks:
+            ENRICHED_DIR.mkdir(parents=True, exist_ok=True)
+            SHARDS_DIR.mkdir(parents=True, exist_ok=True)
+            batches = chunk_list(enrich_tasks, batch_concurrency)
+            log(f"Running {len(enrich_tasks)} Enricher shard(s) across {len(batches)} batch(es)...")
+
+            async def _run_single_enrich_shard(item: dict[str, Any]) -> dict[str, Any]:
+                last_err = ""
+                for attempt in range(enrich_retries + 1):
+                    try:
+                        res = await agent(
+                            prompt=build_enrich_prompt(item, taxonomy_summary),
+                            schema=ENRICH_RESULT_SCHEMA,
+                            role=f"Enrich {item['shard_label']}",
+                            type_name="self",
+                            workspace="inherit",
+                            model="flash",
+                        )
+                        return {"_ok": True, "item": item, "result": res}
+                    except Exception as exc:
+                        last_err = f"{type(exc).__name__}: {exc}"
+                        if attempt < enrich_retries:
+                            log(
+                                f"[WARN] Enrich shard {item['shard_label']} failed "
+                                f"(attempt {attempt + 1}/{enrich_retries + 1}): {last_err} -> retrying..."
+                            )
+                        else:
+                            log(
+                                f"[ERROR] Enrich shard {item['shard_label']} failed "
+                                f"after {enrich_retries + 1} attempt(s): {last_err}"
+                            )
+                return {"_ok": False, "item": item, "error": last_err}
+
+            async def _run_enrich_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return await parallel(batch, _run_single_enrich_shard)
+
+            enrich_results_nested = await pipeline(batches, _run_enrich_batch)
+            for batch_res in enrich_results_nested:
+                for entry in batch_res:
+                    if entry.get("_ok"):
+                        r = entry["result"]
+                        log(
+                            f"[ENRICHED] {r['shard']} -> {r['output_path']} "
+                            f"(n={r['count']}, pass={r['pass_count']}, auto_fixed={r['auto_fixed_count']}, flagged={r['flagged_count']})"
+                        )
+                    else:
+                        item = entry["item"]
+                        ch_fail = item["chapter"]
+                        enrich_failed_by_ch.setdefault(ch_fail, []).append(
+                            f"{item['shard_label']}: {entry.get('error', 'unknown error')}"
+                        )
+        else:
+            log("[RESUME] All enrich shards already exist and are valid.")
+
+        for ch in prechecked_chapters:
+            if ch in enrich_failed_by_ch:
+                err_summary = "; ".join(enrich_failed_by_ch[ch])[:1000]
+                failed_chapters[ch] = f"ENRICH_FAILED: {err_summary}"
+                log(
+                    f"[ERROR] ch{ch:02d} failed Enrich phase -> "
+                    "recording failed status and continuing remaining chapters."
+                )
+                enr_fail_entry = build_chapter_state_entry(
+                    ch,
+                    {"verdict": "ENRICH_FAILED", "error": err_summary},
+                    run_reviewer=False,
+                    raw_sha256=raw_hashes.get(ch),
+                    taxonomy_sha256=curr_taxonomy_sha256,
+                )
+                state = update_wave_state(
+                    lambda s, k=f"ch{ch:02d}", e=enr_fail_entry: s.setdefault("chapters", {}).__setitem__(k, e)
+                )
             else:
-                p_num = shard_idx + 1
-                shard_label = f"ch{ch:02d}_p{p_num}"
-                out_path = SHARDS_DIR / f"ch{ch:02d}_p{p_num}.jsonl"
-                out_rel = f"staging/enriched/shards/ch{ch:02d}_p{p_num}.jsonl"
+                enriched_chapters.append(ch)
 
-            if skip_completed and is_valid_shard_file(out_path, expected_ids, raw_slice=slice_recs):
-                log(f"[RESUME] Skip valid existing shard {out_rel} ({len(expected_ids)} records)")
-                continue
-
-            # Delete stale/invalid output file before launching Enricher so a no-op Enricher
-            # cannot silently pass Phase 3 using stale disk files (M4).
-            if out_path.is_file():
-                out_path.unlink(missing_ok=True)
-                log(f"[CLEANUP] Removed stale target {out_rel} prior to re-enrich")
-
-            ch_has_pending_shards = True
-            suspect_slice = [suspect_by_id[rid] for rid in expected_ids if rid in suspect_by_id]
-            shard_missing_hints = find_missing_hint_ids(slice_recs)
-            enrich_tasks.append(
-                {
-                    "chapter": ch,
-                    "shard_label": shard_label,
-                    "output_rel": out_rel,
-                    "expected_ids": expected_ids,
-                    "suspect_slice": suspect_slice,
-                    "missing_hint_ids": shard_missing_hints,
-                }
-            )
-
-        if num_shards > 1 and ch_has_pending_shards:
-            stale_merged = ENRICHED_DIR / f"ch{ch:02d}_enriched.jsonl"
-            if stale_merged.is_file():
-                stale_merged.unlink(missing_ok=True)
-                log(
-                    f"[CLEANUP] Removed stale merged file staging/enriched/ch{ch:02d}_enriched.jsonl "
-                    "prior to sharded re-enrich"
-                )
-
-    if enrich_tasks:
-        ENRICHED_DIR.mkdir(parents=True, exist_ok=True)
-        SHARDS_DIR.mkdir(parents=True, exist_ok=True)
-        batches = chunk_list(enrich_tasks, batch_concurrency)
-        log(f"Running {len(enrich_tasks)} Enricher shard(s) across {len(batches)} batch(es)...")
-
-        async def _run_enrich_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return await parallel(
-                batch,
-                lambda item: agent(
-                    prompt=build_enrich_prompt(item, taxonomy_summary),
-                    schema=ENRICH_RESULT_SCHEMA,
-                    role=f"Enrich {item['shard_label']}",
-                    type_name="self",
-                    workspace="inherit",
-                    model="flash",
-                ),
-            )
-
-        enrich_results_nested = await pipeline(batches, _run_enrich_batch)
-        for batch_res in enrich_results_nested:
-            for r in batch_res:
-                log(
-                    f"[ENRICHED] {r['shard']} -> {r['output_path']} "
-                    f"(n={r['count']}, pass={r['pass_count']}, auto_fixed={r['auto_fixed_count']}, flagged={r['flagged_count']})"
-                )
-    else:
-        log("[RESUME] All enrich shards already exist and are valid.")
-
-    _verify_readonly_baselines(baseline_hashes, "Phase 2 (Enrich)")
+        _verify_readonly_baselines(baseline_hashes, "Phase 2 (Enrich)")
 
     # ------------------------------------------------------------------
     # Phase 3: Validate & Export (per-chapter isolation + checkpoint)
@@ -1568,12 +2165,13 @@ async def main() -> None:
     phase("Validate & Export")
     export_script = resolve_script("export_output.py", skill_scripts_dir=skill_scripts_dir)
     validated_chapters: list[int] = []
-    failed_chapters: dict[int, str] = {}
+    phase3_chapters = sorted(set(enriched_chapters) | revalidate_only_set)
 
-    for ch in active_chapters:
+    for ch in phase3_chapters:
         val_proc = run_cli(
             build_validate_cmd(ch, python_bin, skill_scripts_dir=skill_scripts_dir),
             check=False,
+            timeout=cli_timeout,
         )
         if val_proc.returncode != 0:
             err_msg = (val_proc.stdout + "\n" + val_proc.stderr).strip()
@@ -1591,6 +2189,7 @@ async def main() -> None:
             val_proc = run_cli(
                 build_validate_cmd(ch, python_bin, skill_scripts_dir=skill_scripts_dir),
                 check=False,
+                timeout=cli_timeout,
             )
             if val_proc.returncode != 0:
                 err_after = (val_proc.stdout + "\n" + val_proc.stderr).strip()
@@ -1604,6 +2203,7 @@ async def main() -> None:
                     {"verdict": "VALIDATE_FAILED", "error": err_after[:1000]},
                     run_reviewer=False,
                     raw_sha256=raw_hashes.get(ch),
+                    taxonomy_sha256=curr_taxonomy_sha256,
                 )
                 state = update_wave_state(
                     lambda s, k=f"ch{ch:02d}", e=fail_entry: s.setdefault("chapters", {}).__setitem__(k, e)
@@ -1620,6 +2220,7 @@ async def main() -> None:
                 str(ch),
             ],
             check=False,
+            timeout=cli_timeout,
         )
         if exp_proc.returncode != 0:
             exp_err = (exp_proc.stdout + "\n" + exp_proc.stderr).strip()
@@ -1633,6 +2234,7 @@ async def main() -> None:
                 {"verdict": "EXPORT_FAILED", "error": exp_err[:1000]},
                 run_reviewer=False,
                 raw_sha256=raw_hashes.get(ch),
+                taxonomy_sha256=curr_taxonomy_sha256,
             )
             state = update_wave_state(
                 lambda s, k=f"ch{ch:02d}", e=exp_fail_entry: s.setdefault("chapters", {}).__setitem__(k, e)
@@ -1645,6 +2247,8 @@ async def main() -> None:
             {"verdict": "VALIDATED_NO_REVIEW"},
             run_reviewer=False,
             raw_sha256=raw_hashes.get(ch),
+            taxonomy_sha256=curr_taxonomy_sha256,
+            shard_raw_hashes=shard_raw_hashes_by_ch.get(ch),
         )
         state = update_wave_state(
             lambda s, k=f"ch{ch:02d}", e=val_entry: s.setdefault("chapters", {}).__setitem__(k, e)
@@ -1772,188 +2376,332 @@ async def main() -> None:
                         valid_repro_paths: dict[str, Path] = {}
                         failure_logs_parts: list[str] = []
 
-                        for rp in repros:
-                            rp_path, err_reason = _validate_repro_path(rp)
-                            if rp_path is None:
-                                ignored_repros.append(rp)
-                                log(
-                                    f"[TRIAGE] Ignoring rejected/invalid repro path ({err_reason}): {rp}"
-                                )
-                                continue
-                            executed_count += 1
-                            rp_proc = run_cli(
-                                [python_bin, str(rp_path)],
-                                check=False,
-                                timeout=repro_timeout,
-                            )
-                            if rp_proc.returncode != 0:
-                                invalid_reason = _is_invalid_repro_crash(rp_proc)
-                                if invalid_reason is not None:
-                                    invalid_repros.append((rp, invalid_reason))
+                        # R2-1/R2-2/R2-5: Snapshot unit artifacts and complete tests/repro tree
+                        # BEFORE executing any Reviewer repro script so side-effect mutations are
+                        # detected, immediately restored, and never baked into initial_unit_snapshot.
+                        initial_unit_snapshot = _snapshot_unit_files(chs)
+                        initial_unit_fp = _fingerprint_unit_artifacts(chs)
+                        repro_snapshot = _snapshot_repro_dir()
+                        round_snapshots: list[dict[str, Any]] = []
+                        try:
+                            for rp in repros:
+                                rp_path, err_reason = _validate_repro_path(rp)
+                                if rp_path is None:
+                                    ignored_repros.append(rp)
                                     log(
-                                        f"[TRIAGE][INVALID_REPRO] {label}: {rp} failed with "
-                                        f"{invalid_reason} (rc={rp_proc.returncode})"
-                                    )
-                                else:
-                                    failing_repros.append(rp)
-                                    valid_repro_paths[rp] = rp_path
-                                    failure_logs_parts.append(
-                                        f"=== {rp} (rc={rp_proc.returncode}) ===\n"
-                                        f"{rp_proc.stdout}\n{rp_proc.stderr}"
-                                    )
-
-                        initial_failing_repros = list(failing_repros)
-
-                        if invalid_repros:
-                            log(
-                                f"[TRIAGE][INVALID_REPRO] {label}: {len(invalid_repros)} repro script(s) "
-                                f"crashed with syntax/import/timeout error ({invalid_repros}) -> "
-                                "REJECTED_INVALID_REPRO (skipping Patcher)."
-                            )
-                            verdict = "REJECTED_INVALID_REPRO"
-                        elif executed_count == 0:
-                            if contradictory_approved:
-                                log(
-                                    f"[TRIAGE] {label}: No valid executable repro scripts "
-                                    f"({len(ignored_repros)} ignored/rejected) for contradictory APPROVED "
-                                    "-> keeping REJECTED."
-                                )
-                                verdict = "REJECTED"
-                            else:
-                                log(
-                                    f"[TRIAGE] {label}: No valid executable repro scripts "
-                                    f"({len(ignored_repros)} ignored/rejected) -> overridden to APPROVED "
-                                    "per Strict Empirical Rule."
-                                )
-                                verdict = "APPROVED"
-                        elif not failing_repros:
-                            if contradictory_approved:
-                                log(
-                                    f"[TRIAGE] {label}: All {executed_count} executed repro script(s) "
-                                    "exited 0, but keeping REJECTED due to contradictory false_pass_count."
-                                )
-                                verdict = "REJECTED"
-                            else:
-                                log(
-                                    f"[TRIAGE] {label}: All {executed_count} executed repro script(s) "
-                                    "exited 0 -> APPROVED."
-                                )
-                                verdict = "APPROVED"
-                        else:
-                            for round_idx in range(1, max_fix_rounds + 1):
-                                log(
-                                    f"[PATCH] {label} round {round_idx}/{max_fix_rounds} for {failing_repros}"
-                                )
-                                pre_patch_snapshot = _snapshot_unit_files(chs)
-                                patch_res = await agent(
-                                    prompt=build_patch_prompt(
-                                        chs,
-                                        issues,
-                                        failing_repros,
-                                        "\n".join(failure_logs_parts),
-                                    ),
-                                    schema=PATCH_RESULT_SCHEMA,
-                                    role=f"Patch {label} r{round_idx}",
-                                    type_name="self",
-                                    workspace="inherit",
-                                    model="flash",
-                                )
-                                log(f"[PATCHED] {label}: {patch_res.get('summary', '')}")
-                                _verify_readonly_baselines(
-                                    baseline_hashes, f"Patch {label} r{round_idx}"
-                                )
-
-                                patch_broke_reason = ""
-                                for c in chs:
-                                    v_proc = run_cli(
-                                        build_validate_cmd(
-                                            c, python_bin, skill_scripts_dir=skill_scripts_dir
-                                        ),
-                                        check=False,
-                                    )
-                                    if v_proc.returncode != 0:
-                                        patch_broke_reason = (
-                                            f"validate_enriched failed for ch{c:02d} "
-                                            f"(rc={v_proc.returncode}):\n{v_proc.stdout}\n{v_proc.stderr}"
-                                        )
-                                        break
-
-                                if not patch_broke_reason:
-                                    e_proc = run_cli(
-                                        [
-                                            python_bin,
-                                            str(export_script),
-                                            "--root-dir",
-                                            str(ROOT_DIR),
-                                            "--chapters",
-                                            *[str(c) for c in chs],
-                                        ],
-                                        check=False,
-                                    )
-                                    if e_proc.returncode != 0:
-                                        patch_broke_reason = (
-                                            f"export_output failed for {label} "
-                                            f"(rc={e_proc.returncode}):\n{e_proc.stdout}\n{e_proc.stderr}"
-                                        )
-
-                                if patch_broke_reason:
-                                    _restore_unit_files(chs, pre_patch_snapshot)
-                                    log(
-                                        f"[ERROR] Patch round {round_idx}/{max_fix_rounds} for {label} "
-                                        f"broke validation/export -> rolled back. {patch_broke_reason[:500]}"
-                                    )
-                                    failure_logs_parts.append(
-                                        f"=== Patch round {round_idx} validation/export failure (rolled back) ===\n"
-                                        f"{patch_broke_reason}"
+                                        f"[TRIAGE] Ignoring rejected/invalid repro path ({err_reason}): {rp}"
                                     )
                                     continue
+                                executed_count += 1
+                                rp_proc = run_cli(
+                                    [python_bin, str(rp_path)],
+                                    check=False,
+                                    timeout=repro_timeout,
+                                    env=_build_repro_env(),
+                                )
+                                init_unit_diff = _diff_unit_fingerprints(
+                                    initial_unit_fp, _fingerprint_unit_artifacts(chs)
+                                )
+                                init_repro_tampered = _verify_and_restore_repro_snapshot(
+                                    repro_snapshot
+                                )
+                                if init_unit_diff or init_repro_tampered:
+                                    if init_unit_diff:
+                                        _restore_unit_files(chs, initial_unit_snapshot)
+                                    reason_code = (
+                                        "MUTATED_UNIT_ARTIFACTS"
+                                        if init_unit_diff
+                                        else "MUTATED_REPRO_DIR"
+                                    )
+                                    invalid_repros.append((rp, reason_code))
+                                    details: list[str] = []
+                                    if init_unit_diff:
+                                        details.append(
+                                            f"unit artifacts: {'; '.join(init_unit_diff[:5])}"
+                                        )
+                                    if init_repro_tampered:
+                                        details.append(
+                                            f"tests/repro: {'; '.join(init_repro_tampered[:5])}"
+                                        )
+                                    log(
+                                        f"[TRIAGE][INVALID_REPRO][TAMPER] {label}: {rp} mutated "
+                                        f"workspace during initial execution ({'; '.join(details)}) "
+                                        "-> restored & marked invalid"
+                                    )
+                                    continue
+                                if rp_proc.returncode != 0:
+                                    invalid_reason = _is_invalid_repro_crash(rp_proc)
+                                    if invalid_reason is not None:
+                                        invalid_repros.append((rp, invalid_reason))
+                                        log(
+                                            f"[TRIAGE][INVALID_REPRO] {label}: {rp} failed with "
+                                            f"{invalid_reason} (rc={rp_proc.returncode})"
+                                        )
+                                    else:
+                                        failing_repros.append(rp)
+                                        valid_repro_paths[rp] = rp_path
+                                        failure_logs_parts.append(
+                                            f"=== {rp} (rc={rp_proc.returncode}) ===\n"
+                                            f"{rp_proc.stdout}\n{rp_proc.stderr}"
+                                        )
 
-                                still_failing: list[str] = []
-                                new_logs: list[str] = []
-                                for rp in failing_repros:
-                                    re_path, re_err = _validate_repro_path(rp)
-                                    if re_path is None:
-                                        still_failing.append(rp)
-                                        new_logs.append(
-                                            f"=== {rp} (re-check path invalid: {re_err}) ==="
+                            # H1: Catch any malicious Repro tampering with read-only raw/taxonomy immediately
+                            _verify_readonly_baselines(
+                                baseline_hashes, f"Initial repro execution {label}"
+                            )
+                            initial_failing_repros = list(failing_repros)
+
+                            if not failing_repros and invalid_repros:
+                                log(
+                                    f"[TRIAGE][INVALID_REPRO] {label}: {len(invalid_repros)} repro script(s) "
+                                    f"invalid/crashed/tampered ({invalid_repros}) -> "
+                                    "REJECTED_INVALID_REPRO (skipping Patcher)."
+                                )
+                                verdict = "REJECTED_INVALID_REPRO"
+                            elif not failing_repros and executed_count == 0:
+                                if contradictory_approved:
+                                    log(
+                                        f"[TRIAGE] {label}: No valid executable repro scripts "
+                                        f"({len(ignored_repros)} ignored/rejected) for contradictory APPROVED "
+                                        "-> keeping REJECTED."
+                                    )
+                                    verdict = "REJECTED"
+                                else:
+                                    log(
+                                        f"[TRIAGE] {label}: No valid executable repro scripts "
+                                        f"({len(ignored_repros)} ignored/rejected) -> overridden to APPROVED "
+                                        "per Strict Empirical Rule."
+                                    )
+                                    verdict = "APPROVED"
+                            elif not failing_repros:
+                                if contradictory_approved:
+                                    log(
+                                        f"[TRIAGE] {label}: All {executed_count} executed repro script(s) "
+                                        "exited 0, but keeping REJECTED due to contradictory false_pass_count."
+                                    )
+                                    verdict = "REJECTED"
+                                else:
+                                    log(
+                                        f"[TRIAGE] {label}: All {executed_count} executed repro script(s) "
+                                        "exited 0 -> APPROVED."
+                                    )
+                                    verdict = "APPROVED"
+                            else:
+                                if invalid_repros:
+                                    log(
+                                        f"[TRIAGE][WARN] {label}: {len(failing_repros)} valid failing repro(s) "
+                                        f"will be patched despite {len(invalid_repros)} invalid repro(s)."
+                                    )
+                                for round_idx in range(1, max_fix_rounds + 1):
+                                    log(
+                                        f"[PATCH] {label} round {round_idx}/{max_fix_rounds} for {failing_repros}"
+                                    )
+                                    if round_idx == 1:
+                                        pre_patch_snapshot = initial_unit_snapshot
+                                    else:
+                                        pre_patch_snapshot = _snapshot_unit_files(chs)
+                                        round_snapshots.append(pre_patch_snapshot)
+
+                                    patch_res = await agent(
+                                        prompt=build_patch_prompt(
+                                            chs,
+                                            issues,
+                                            failing_repros,
+                                            "\n".join(failure_logs_parts),
+                                        ),
+                                        schema=PATCH_RESULT_SCHEMA,
+                                        role=f"Patch {label} r{round_idx}",
+                                        type_name="self",
+                                        workspace="inherit",
+                                        model="flash",
+                                    )
+                                    log(f"[PATCHED] {label}: {patch_res.get('summary', '')}")
+                                    _verify_readonly_baselines(
+                                        baseline_hashes, f"Patch {label} r{round_idx}"
+                                    )
+
+                                    # H1 (R2-1 & R2-5): Verify Patcher did NOT add, modify, delete,
+                                    # or replace any file/fixture/directory under TESTS_REPRO_DIR
+                                    tampered_repros = _verify_and_restore_repro_snapshot(repro_snapshot)
+                                    if tampered_repros:
+                                        _restore_unit_files(chs, pre_patch_snapshot)
+                                        log(
+                                            f"[ERROR][TAMPER] Patcher modified read-only repro tree "
+                                            f"for {label} round {round_idx}/{max_fix_rounds}: "
+                                            f"{'; '.join(tampered_repros)} -> rolled back & rejected"
+                                        )
+                                        failure_logs_parts.append(
+                                            f"=== Patch round {round_idx} TAMPER DETECTED (rolled back) ===\n"
+                                            "Patcher modified read-only repro tree: "
+                                            + "; ".join(tampered_repros)
                                         )
                                         continue
-                                    re_proc = run_cli(
-                                        [python_bin, str(re_path)],
-                                        check=False,
-                                        timeout=repro_timeout,
-                                    )
-                                    if re_proc.returncode != 0:
-                                        still_failing.append(rp)
-                                        new_logs.append(
-                                            f"=== {rp} (rc={re_proc.returncode}) ===\n"
-                                            f"{re_proc.stdout}\n{re_proc.stderr}"
-                                        )
-                                failing_repros = still_failing
-                                failure_logs_parts = new_logs
-                                if not failing_repros:
-                                    break
 
-                            if not failing_repros:
-                                for rp in initial_failing_repros:
-                                    src_rp = valid_repro_paths.get(rp)
-                                    if src_rp is not None and src_rp.is_file():
-                                        dst_rp = _absorb_regression_repro(src_rp, run_label)
-                                        absorbed_repros.append(
-                                            str(dst_rp.relative_to(ROOT_DIR)).replace("\\", "/")
+                                    patch_broke_reason = ""
+                                    for c in chs:
+                                        v_proc = run_cli(
+                                            build_validate_cmd(
+                                                c, python_bin, skill_scripts_dir=skill_scripts_dir
+                                            ),
+                                            check=False,
+                                            timeout=cli_timeout,
                                         )
-                                verdict = "APPROVED"
-                                post_patch_repro_passed = True
-                                log(
-                                    f"[TRIAGE] {label}: All repros now pass (rc=0) -> "
-                                    "APPROVED & absorbed into tests/regression/."
-                                )
-                            else:
-                                verdict = "REJECTED"
-                                log(
-                                    f"[TRIAGE] {label}: Repro(s) still failing after "
-                                    f"{max_fix_rounds} round(s): {failing_repros}"
-                                )
+                                        if v_proc.returncode != 0:
+                                            patch_broke_reason = (
+                                                f"validate_enriched failed for ch{c:02d} "
+                                                f"(rc={v_proc.returncode}):\n{v_proc.stdout}\n{v_proc.stderr}"
+                                            )
+                                            break
+
+                                    if not patch_broke_reason:
+                                        e_proc = run_cli(
+                                            [
+                                                python_bin,
+                                                str(export_script),
+                                                "--root-dir",
+                                                str(ROOT_DIR),
+                                                "--chapters",
+                                                *[str(c) for c in chs],
+                                            ],
+                                            check=False,
+                                            timeout=cli_timeout,
+                                        )
+                                        if e_proc.returncode != 0:
+                                            patch_broke_reason = (
+                                                f"export_output failed for {label} "
+                                                f"(rc={e_proc.returncode}):\n{e_proc.stdout}\n{e_proc.stderr}"
+                                            )
+
+                                    if patch_broke_reason:
+                                        _restore_unit_files(chs, pre_patch_snapshot)
+                                        log(
+                                            f"[ERROR] Patch round {round_idx}/{max_fix_rounds} for {label} "
+                                            f"broke validation/export -> rolled back. {patch_broke_reason[:500]}"
+                                        )
+                                        failure_logs_parts.append(
+                                            f"=== Patch round {round_idx} validation/export failure (rolled back) ===\n"
+                                            f"{patch_broke_reason}"
+                                        )
+                                        continue
+
+                                    # R2-2 & R2-3: Re-run ALL `initial_failing_repros` (catching
+                                    # cross-round regressions) while guarding unit artifacts & repro tree
+                                    still_failing: list[str] = []
+                                    new_logs: list[str] = []
+                                    post_exec_tamper_msgs: list[str] = []
+                                    post_patch_snapshot = _snapshot_unit_files(chs)
+                                    post_patch_fp = _fingerprint_unit_artifacts(chs)
+                                    try:
+                                        for rp in initial_failing_repros:
+                                            re_path, re_err = _validate_repro_path(rp)
+                                            if re_path is None:
+                                                still_failing.append(rp)
+                                                new_logs.append(
+                                                    f"=== {rp} (re-check path invalid: {re_err}) ==="
+                                                )
+                                                continue
+                                            re_proc = run_cli(
+                                                [python_bin, str(re_path)],
+                                                check=False,
+                                                timeout=repro_timeout,
+                                                env=_build_repro_env(),
+                                            )
+                                            post_unit_diff = _diff_unit_fingerprints(
+                                                post_patch_fp, _fingerprint_unit_artifacts(chs)
+                                            )
+                                            post_repro_tampered = _verify_and_restore_repro_snapshot(
+                                                repro_snapshot
+                                            )
+                                            if post_unit_diff or post_repro_tampered:
+                                                if post_unit_diff:
+                                                    _restore_unit_files(chs, post_patch_snapshot)
+                                                reason_code = (
+                                                    "MUTATED_UNIT_ARTIFACTS"
+                                                    if post_unit_diff
+                                                    else "MUTATED_REPRO_DIR"
+                                                )
+                                                invalid_repros.append((rp, reason_code))
+                                                still_failing.append(rp)
+                                                if post_unit_diff:
+                                                    post_exec_tamper_msgs.append(
+                                                        f"{rp} mutated unit artifacts: "
+                                                        + "; ".join(post_unit_diff[:5])
+                                                    )
+                                                if post_repro_tampered:
+                                                    post_exec_tamper_msgs.append(
+                                                        f"{rp} mutated tests/repro: "
+                                                        + "; ".join(post_repro_tampered[:5])
+                                                    )
+                                                continue
+                                            if re_proc.returncode != 0:
+                                                still_failing.append(rp)
+                                                new_logs.append(
+                                                    f"=== {rp} (rc={re_proc.returncode}) ===\n"
+                                                    f"{re_proc.stdout}\n{re_proc.stderr}"
+                                                )
+                                    finally:
+                                        _cleanup_unit_snapshot(post_patch_snapshot)
+
+                                    _verify_readonly_baselines(
+                                        baseline_hashes, f"Post-patch repro execution {label} r{round_idx}"
+                                    )
+                                    if post_exec_tamper_msgs:
+                                        _restore_unit_files(chs, pre_patch_snapshot)
+                                        log(
+                                            f"[ERROR][TAMPER] Repro script(s) mutated workspace during "
+                                            f"re-execution for {label} round {round_idx}/{max_fix_rounds}: "
+                                            f"{'; '.join(post_exec_tamper_msgs)} -> rolled back & rejected"
+                                        )
+                                        failure_logs_parts.append(
+                                            f"=== Patch round {round_idx} post-exec tamper (rolled back) ===\n"
+                                            + "; ".join(post_exec_tamper_msgs)
+                                        )
+                                        continue
+
+                                    failing_repros = still_failing
+                                    failure_logs_parts = new_logs
+                                    if not failing_repros:
+                                        break
+
+                                if not failing_repros:
+                                    invalid_repro_set = {r for r, _ in invalid_repros}
+                                    for rp in initial_failing_repros:
+                                        if rp in invalid_repro_set:
+                                            continue
+                                        src_rp = valid_repro_paths.get(rp)
+                                        if src_rp is not None and src_rp.is_file():
+                                            dst_rp = _absorb_regression_repro(src_rp, run_label)
+                                            absorbed_repros.append(
+                                                str(dst_rp.relative_to(ROOT_DIR)).replace("\\", "/")
+                                            )
+                                    post_patch_repro_passed = True
+                                    if invalid_repros:
+                                        verdict = "REJECTED_INVALID_REPRO"
+                                        log(
+                                            f"[TRIAGE][INVALID_REPRO] {label}: Valid repro(s) now pass & "
+                                            f"absorbed into tests/regression/, but {len(invalid_repros)} "
+                                            f"invalid repro(s) remain ({invalid_repros}) -> REJECTED_INVALID_REPRO."
+                                        )
+                                    else:
+                                        verdict = "APPROVED"
+                                        log(
+                                            f"[TRIAGE] {label}: All repros now pass (rc=0) -> "
+                                            "APPROVED & absorbed into tests/regression/."
+                                        )
+                                else:
+                                    _restore_unit_files(chs, initial_unit_snapshot)
+                                    verdict = (
+                                        "REJECTED_INVALID_REPRO" if invalid_repros else "REJECTED"
+                                    )
+                                    log(
+                                        f"[TRIAGE] {label}: Repro(s) still failing after "
+                                        f"{max_fix_rounds} round(s) -> rolled back unverified patch & "
+                                        f"marked {verdict}: {failing_repros}"
+                                    )
+                        finally:
+                            for rsnap in round_snapshots:
+                                _cleanup_unit_snapshot(rsnap)
+                            _cleanup_unit_snapshot(initial_unit_snapshot)
 
                 _verify_readonly_baselines(baseline_hashes, f"Review unit {label}")
 
@@ -1975,6 +2723,8 @@ async def main() -> None:
                         rev_info,
                         run_reviewer=True,
                         raw_sha256=raw_hashes.get(c),
+                        taxonomy_sha256=curr_taxonomy_sha256,
+                        shard_raw_hashes=shard_raw_hashes_by_ch.get(c),
                     )
                 state = update_wave_state(
                     lambda s, entries=unit_entries: s.setdefault("chapters", {}).update(entries)
@@ -2012,9 +2762,21 @@ async def main() -> None:
                     review_by_ch.get(ch, {}),
                     run_reviewer=run_reviewer,
                     raw_sha256=raw_hashes.get(ch),
+                    taxonomy_sha256=curr_taxonomy_sha256,
+                    shard_raw_hashes=shard_raw_hashes_by_ch.get(ch),
                 )
                 chapters_map[ch_key] = ch_entry
             rows.append(ch_entry)
+
+        if mark_pilot:
+            existing_pilot = {int(c) for c in s.get("pilot_completed", [])}
+            newly_approved = {
+                int(r["chapter"])
+                for r in rows
+                if r.get("status") == "approved"
+            }
+            if newly_approved:
+                s["pilot_completed"] = sorted(existing_pilot | newly_approved)
 
         prev_repros = s.get("waves", {}).get(run_label, {}).get("absorbed_repros", [])
         merged: list[str] = []
@@ -2071,7 +2833,8 @@ async def main() -> None:
             f"| ch{r['chapter']:02d} | {r['total']} | {r['pass']} | {r['auto_fixed']} | "
             f"{r['flagged']} | {r.get('verdict', r.get('status', '').upper())} | {fp_disp} |"
         )
-    summary_md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    with summary_md_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(md_lines) + "\n")
 
     log(f"Saved state -> {WAVE_STATE_PATH}")
     log(f"Saved summary -> {summary_md_path}")
