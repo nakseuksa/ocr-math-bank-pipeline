@@ -24,3 +24,6 @@ output/
 flagged/
 reports/
 scratch/
+
+# Local docs (not part of the repo)
+docs/

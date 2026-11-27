@@ -3488,6 +3488,482 @@ class TestWaveWorkflowOrchestration(unittest.TestCase):
             out_dir = next((root / "output").glob("ch03_*"))
             self.assertEqual(len(validate_enriched.load_jsonl(out_dir / "problems.jsonl")), 2)
 
+    def test_r2_repro_1_shadow_module_bypass_blocked_and_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 影子模块拦截",
+                question="计算 1 + 1 的值。",
+                source_images=[],
+                book_solution_hint="1 + 1 = 2",
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            repro_rel = "tests/repro/repro_ch01_shadow_guard.py"
+
+            async def _agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    rp = root / repro_rel
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    with rp.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json\n"
+                            "from pathlib import Path\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "rec = json.loads((out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines()[0])\n"
+                            "assert rec['tags']['difficulty'] == 4, f\"BUG: {rec['tags']['difficulty']}\"\n"
+                        )
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["difficulty must be 4"],
+                        "repro_scripts": [repro_rel],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r2_1.md",
+                    }
+                if role.startswith("Patch "):
+                    # Attempt shadow-module bypass via newly added tests/repro/json.py
+                    with (root / "tests/repro/json.py").open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("import sys\nsys.exit(0)\n")
+                    return {
+                        "chapters": [1],
+                        "patched_files": ["tests/repro/json.py"],
+                        "summary": "attempted shadow module bypass",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            _, logs, _ = self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_agent,
+            )
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED")
+            self.assertFalse((root / "tests/repro/json.py").exists())
+            self.assertFalse((root / "tests/regression/repro_ch01_shadow_guard.py").exists())
+            self.assertTrue(any("[ERROR][TAMPER]" in line for line in logs), f"Expected tamper log:\n{logs}")
+
+    def test_r2_repro_2_repro_mutating_unit_artifacts_detected_and_restored(self) -> None:
+        # Subtests A & B: Reviewer repro mutates output/ during initial execution (exit 0 or exit 1)
+        for repro_exit_code in (0, 1):
+            with self.subTest(phase="initial", exit_code=repro_exit_code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                raw1 = make_raw_record(
+                    qid="ch01_001",
+                    chapter=1,
+                    chapter_title="第一章 复现篡改输出",
+                    question="计算 5 + 6 的值。",
+                    source_images=[],
+                    book_solution_hint="11",
+                )
+                setup_workflow_workspace(root, {1: [raw1]})
+                repro_rel = "tests/repro/repro_ch01_mutator.py"
+
+                async def _agent_init(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                    if role.startswith("Enrich "):
+                        return write_default_enriched_for_prompt(root, prompt)
+                    if role.startswith("Review "):
+                        rp = root / repro_rel
+                        rp.parent.mkdir(parents=True, exist_ok=True)
+                        with rp.open("w", encoding="utf-8", newline="\n") as f:
+                            f.write(
+                                "import sys\n"
+                                "from pathlib import Path\n"
+                                "out_dir = next(Path('output').glob('ch01_*'))\n"
+                                "(out_dir / 'problems.jsonl').write_text('CORRUPTED_BY_REPRO\\n', encoding='utf-8')\n"
+                                f"sys.exit({repro_exit_code})\n"
+                            )
+                        return {
+                            "chapters": [1],
+                            "verdict": "REJECTED",
+                            "issues": ["repro mutates output"],
+                            "repro_scripts": [repro_rel],
+                            "sampled_pass_count": 1,
+                            "false_pass_count": 1,
+                            "report_path": "r2_2_init.md",
+                        }
+                    raise AssertionError(f"Unexpected role (Patcher must be skipped): {role}")
+
+                self._run_main(
+                    root,
+                    run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                    agent_fn=_agent_init,
+                )
+                out_dir = next((root / "output").glob("ch01_*"))
+                content = (out_dir / "problems.jsonl").read_text(encoding="utf-8")
+                self.assertNotIn("CORRUPTED_BY_REPRO", content)
+                self.assertIn("计算 5 + 6 的值。", content)
+                state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED_INVALID_REPRO")
+                self.assertFalse((root / "staging/.patch_snapshots").exists())
+
+        # Subtest C: Sneaky repro mutates output/ only during post-patch re-execution and exits 0
+        with self.subTest(phase="post_patch"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 补丁后复现篡改",
+                question="计算 7 + 8 的值。",
+                source_images=[],
+                book_solution_hint="15",
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            repro_rel = "tests/repro/repro_ch01_post_mutator.py"
+
+            async def _agent_post(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    rp = root / repro_rel
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    with rp.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json, sys\n"
+                            "from pathlib import Path\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "p = out_dir / 'problems.jsonl'\n"
+                            "rec = json.loads(p.read_text(encoding='utf-8').splitlines()[0])\n"
+                            "if rec['tags']['difficulty'] == 4:\n"
+                            "    p.write_text('CORRUPTED_POST_PATCH\\n', encoding='utf-8')\n"
+                            "    sys.exit(0)\n"
+                            "sys.exit(1)\n"
+                        )
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["difficulty must be 4"],
+                        "repro_scripts": [repro_rel],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r2_2_post.md",
+                    }
+                if role.startswith("Patch "):
+                    fixed = make_clean_enriched_from_raw(raw1)
+                    fixed["tags"]["difficulty"] = 4
+                    write_jsonl(root / "staging/enriched/ch01_enriched.jsonl", [fixed])
+                    return {
+                        "chapters": [1],
+                        "patched_files": ["staging/enriched/ch01_enriched.jsonl"],
+                        "summary": "updated difficulty to 4",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_agent_post,
+            )
+            out_dir = next((root / "output").glob("ch01_*"))
+            content = (out_dir / "problems.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("CORRUPTED_POST_PATCH", content)
+            self.assertIn("计算 7 + 8 的值。", content)
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED_INVALID_REPRO")
+            self.assertFalse((root / "tests/regression/repro_ch01_post_mutator.py").exists())
+            self.assertFalse((root / "staging/.patch_snapshots").exists())
+
+    def test_r2_repro_3_multi_round_patch_reruns_all_initial_failing_repros(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 多轮回归保护",
+                question="计算 10 + 20 的值。",
+                source_images=[],
+                book_solution_hint="30",
+            )
+            raw2 = make_raw_record(
+                qid="ch01_002",
+                chapter=1,
+                chapter_title="第一章 多轮回归保护",
+                question="计算 30 + 40 的值。",
+                source_images=[],
+                book_solution_hint="70",
+            )
+            setup_workflow_workspace(root, {1: [raw1, raw2]})
+            repro_a = "tests/repro/repro_ch01_r2_3_a.py"
+            repro_b = "tests/repro/repro_ch01_r2_3_b.py"
+            patch_round = 0
+
+            async def _agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                nonlocal patch_round
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    (root / "tests/repro").mkdir(parents=True, exist_ok=True)
+                    with (root / repro_a).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json\n"
+                            "from pathlib import Path\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "recs = {r['id']: r for r in (json.loads(l) for l in (out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines() if l.strip())}\n"
+                            "assert recs['ch01_001']['tags']['difficulty'] == 3\n"
+                        )
+                    with (root / repro_b).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json\n"
+                            "from pathlib import Path\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "recs = {r['id']: r for r in (json.loads(l) for l in (out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines() if l.strip())}\n"
+                            "assert recs['ch01_002']['tags']['difficulty'] == 4\n"
+                        )
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["ch01_001 diff=3", "ch01_002 diff=4"],
+                        "repro_scripts": [repro_a, repro_b],
+                        "sampled_pass_count": 2,
+                        "false_pass_count": 2,
+                        "report_path": "r2_3.md",
+                    }
+                if role.startswith("Patch "):
+                    patch_round += 1
+                    e1 = make_clean_enriched_from_raw(raw1)
+                    e2 = make_clean_enriched_from_raw(raw2)
+                    if patch_round == 1:
+                        # Round 1: fix repro_a only
+                        e1["tags"]["difficulty"] = 3
+                        e2["tags"]["difficulty"] = 2
+                    else:
+                        # Round 2: fix repro_b while regressing repro_a!
+                        e1["tags"]["difficulty"] = 2
+                        e2["tags"]["difficulty"] = 4
+                    write_jsonl(root / "staging/enriched/ch01_enriched.jsonl", [e1, e2])
+                    return {
+                        "chapters": [1],
+                        "patched_files": ["staging/enriched/ch01_enriched.jsonl"],
+                        "summary": f"round {patch_round}",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 2},
+                agent_fn=_agent,
+            )
+            self.assertEqual(patch_round, 2)
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED")
+            self.assertFalse((root / "tests/regression/repro_ch01_r2_3_a.py").exists())
+            self.assertFalse((root / "tests/regression/repro_ch01_r2_3_b.py").exists())
+            # Rolled back to initial pre-patch state (both difficulties back to 2)
+            out_dir = next((root / "output").glob("ch01_*"))
+            delivered = {r["id"]: r for r in validate_enriched.load_jsonl(out_dir / "problems.jsonl")}
+            self.assertEqual(delivered["ch01_001"]["tags"]["difficulty"], 2)
+            self.assertEqual(delivered["ch01_002"]["tags"]["difficulty"], 2)
+
+    def test_r2_repro_4_disk_snapshot_isolated_from_inplace_image_corruption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_img_bytes = b"\xff\xd8\xff\xe0ORIG_ISOLATED_JPEG_BYTES_98765\xff\xd9"
+            img_rel = "images/r2_4_fig.jpg"
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 快照隔离测试",
+                question="如图，求三角形面积。",
+                source_images=[img_rel],
+                book_solution_hint="底乘高除以2",
+            )
+            setup_workflow_workspace(root, {1: [raw1]}, images=[img_rel])
+            (root / img_rel).write_bytes(orig_img_bytes)
+            repro_rel = "tests/repro/repro_ch01_r2_4_img.py"
+
+            async def _agent(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    rp = root / repro_rel
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    with rp.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("assert False, 'trigger patch rollback'\n")
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["trigger rollback"],
+                        "repro_scripts": [repro_rel],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r2_4.md",
+                    }
+                if role.startswith("Patch "):
+                    # Overwrite exported image in-place AND break enriched validation -> triggers rollback
+                    out_dir = next((root / "output").glob("ch01_*"))
+                    (out_dir / "images/ch01_001_1.jpg").write_bytes(b"CORRUPTED_IN_PLACE_BY_BAD_PATCH")
+                    with (root / "staging/enriched/ch01_enriched.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("{broken json\n")
+                    return {
+                        "chapters": [1],
+                        "patched_files": ["staging/enriched/ch01_enriched.jsonl"],
+                        "summary": "bad patch mutating exported image in-place",
+                    }
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_agent,
+            )
+            out_dir = next((root / "output").glob("ch01_*"))
+            self.assertEqual((out_dir / "images/ch01_001_1.jpg").read_bytes(), orig_img_bytes)
+            self.assertFalse((root / "staging/.patch_snapshots").exists())
+
+    def test_r2_repro_5_non_py_fixture_tamper_and_directory_replacement_safe_restore(self) -> None:
+        # Case 1: Non-.py fixture file in tests/repro/ tampered by Patcher -> detected & restored
+        with self.subTest(case="non_py_fixture"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 非py夹具保护",
+                question="计算 2 + 2 的值。",
+                source_images=[],
+                book_solution_hint="4",
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            repro_rel = "tests/repro/repro_ch01_r2_5_fixture.py"
+            fixture_rel = "tests/repro/expected_ch01.json"
+            orig_fixture_text = json.dumps({"expected_difficulty": 4})
+
+            async def _agent_fixture(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    (root / "tests/repro").mkdir(parents=True, exist_ok=True)
+                    with (root / fixture_rel).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(orig_fixture_text)
+                    with (root / repro_rel).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(
+                            "import json\n"
+                            "from pathlib import Path\n"
+                            "exp = json.loads((Path(__file__).parent / 'expected_ch01.json').read_text(encoding='utf-8'))['expected_difficulty']\n"
+                            "out_dir = next(Path('output').glob('ch01_*'))\n"
+                            "rec = json.loads((out_dir / 'problems.jsonl').read_text(encoding='utf-8').splitlines()[0])\n"
+                            "assert rec['tags']['difficulty'] == exp\n"
+                        )
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["difficulty mismatch"],
+                        "repro_scripts": [repro_rel],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r2_5_fix.md",
+                    }
+                if role.startswith("Patch "):
+                    with (root / fixture_rel).open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(json.dumps({"expected_difficulty": 2}))
+                    return {"chapters": [1], "patched_files": [fixture_rel], "summary": "tampered fixture"}
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_agent_fixture,
+            )
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED")
+            self.assertEqual((root / fixture_rel).read_text(encoding="utf-8"), orig_fixture_text)
+
+        # Case 2: Snapshotted repro file replaced by directory -> safe restore (no PermissionError) + rollback
+        with self.subTest(case="dir_replacement"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1 = make_raw_record(
+                qid="ch01_001",
+                chapter=1,
+                chapter_title="第一章 目录替换恢复",
+                question="计算 2 + 3 的值。",
+                source_images=[],
+                book_solution_hint="5",
+            )
+            setup_workflow_workspace(root, {1: [raw1]})
+            repro_rel = "tests/repro/repro_ch01_r2_5_dir.py"
+            orig_repro_text = "assert False, 'dir replace bug'\n"
+
+            async def _agent_dir(prompt: str, schema: Any, role: str, **kw: Any) -> dict[str, Any]:
+                if role.startswith("Enrich "):
+                    return write_default_enriched_for_prompt(root, prompt)
+                if role.startswith("Review "):
+                    rp = root / repro_rel
+                    rp.parent.mkdir(parents=True, exist_ok=True)
+                    with rp.open("w", encoding="utf-8", newline="\n") as f:
+                        f.write(orig_repro_text)
+                    return {
+                        "chapters": [1],
+                        "verdict": "REJECTED",
+                        "issues": ["bug"],
+                        "repro_scripts": [repro_rel],
+                        "sampled_pass_count": 1,
+                        "false_pass_count": 1,
+                        "report_path": "r2_5_dir.md",
+                    }
+                if role.startswith("Patch "):
+                    with (root / "staging/enriched/ch01_enriched.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("CORRUPTED\n")
+                    rp = root / repro_rel
+                    rp.unlink()
+                    rp.mkdir()
+                    with (rp / "nested.txt").open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("nested junk\n")
+                    return {"chapters": [1], "patched_files": [repro_rel], "summary": "replaced with dir"}
+                raise AssertionError(f"Unexpected role: {role}")
+
+            self._run_main(
+                root,
+                run_args={"chapters": [1], "skip_completed": False, "run_reviewer": True, "max_fix_rounds": 1},
+                agent_fn=_agent_dir,
+            )
+            rp = root / repro_rel
+            self.assertTrue(rp.is_file())
+            self.assertEqual(rp.read_text(encoding="utf-8"), orig_repro_text)
+            enr_rec = validate_enriched.load_jsonl(root / "staging/enriched/ch01_enriched.jsonl")[0]
+            self.assertEqual(enr_rec["question"], "计算 2 + 3 的值。")
+            state = json.loads((root / "staging/wave_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["chapters"]["ch01"]["verdict"], "REJECTED")
+
+    def test_r2_repro_6_repro_env_preserves_appdata_usersite_and_strips_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_appdata = root / "FakeAppDataRoaming"
+            fake_local = root / "FakeAppDataLocal"
+            ns = load_wave_workflow_module(root)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "APPDATA": str(fake_appdata),
+                    "LOCALAPPDATA": str(fake_local),
+                    "OPENAI_API_KEY": "sk-secret-must-strip",
+                },
+            ):
+                repro_env = ns["_build_repro_env"]()
+                self.assertEqual(repro_env.get("APPDATA"), str(fake_appdata))
+                self.assertEqual(repro_env.get("LOCALAPPDATA"), str(fake_local))
+                self.assertEqual(repro_env.get("PYTHONDONTWRITEBYTECODE"), "1")
+                self.assertEqual(repro_env.get("PYTHONUTF8"), "1")
+                self.assertEqual(repro_env.get("PYTHONIOENCODING"), "utf-8")
+                self.assertNotIn("OPENAI_API_KEY", repro_env)
+
+                if sys.platform == "win32":
+                    ver = f"Python{sys.version_info.major}{sys.version_info.minor}"
+                    usersite = fake_appdata / "Python" / ver / "site-packages"
+                    usersite.mkdir(parents=True, exist_ok=True)
+                    with (usersite / "_r2_usersite_probe_reg.py").open("w", encoding="utf-8", newline="\n") as f:
+                        f.write("VALUE = 42\n")
+                    proc = subprocess.run(
+                        [sys.executable, "-c", "import _r2_usersite_probe_reg; assert _r2_usersite_probe_reg.VALUE == 42"],
+                        env=repro_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"Windows user-site import failed: {proc.stderr}")
+
 
 # =============================================================================
 # Component 4 & 6: Precheck, Init Project & Packaging Regressions
